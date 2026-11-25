@@ -11,8 +11,12 @@ from app.domain.value_objects.client_message_id import ClientMessageId
 from app.domain.value_objects.direct_participants import DirectParticipants
 from app.domain.value_objects.message_content import MessageContent
 from app.domain.value_objects.message_position import MessagePosition
-from app.infrastructure.persistence.cassandra.dialogues import CassandraDirectDialogs
-from app.infrastructure.persistence.cassandra.messages import CassandraMessages
+from app.infrastructure.persistence.cassandra.repositories.dialogues import (
+    CassandraDirectDialogs,
+)
+from app.infrastructure.persistence.cassandra.repositories.messages import (
+    CassandraMessages,
+)
 
 NOW = datetime(2026, 11, 17, tzinfo=UTC)
 
@@ -21,8 +25,10 @@ NOW = datetime(2026, 11, 17, tzinfo=UTC)
 async def test_accepted_send_recovers_history_sync_and_outbox_after_restart(
     cassandra_session, monkeypatch
 ):
-    from app.infrastructure.persistence.cassandra.outbox import CassandraOutbox
-    from app.infrastructure.persistence.cassandra.views import CassandraMessageViews
+    from app.infrastructure.persistence.cassandra.projections.views import (
+        CassandraMessageViews,
+    )
+    from app.infrastructure.persistence.cassandra.recovery.outbox import CassandraOutbox
 
     sender, recipient = uuid7(), uuid7()
     dialog = DirectDialog.create(

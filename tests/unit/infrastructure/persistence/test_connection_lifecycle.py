@@ -1,7 +1,7 @@
 import pytest
 from cqltrack.config import Config
 
-from app.infrastructure.persistence.cassandra import connection
+from app.infrastructure.persistence.cassandra.driver import connection
 
 
 @pytest.mark.asyncio

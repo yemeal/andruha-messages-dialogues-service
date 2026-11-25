@@ -15,7 +15,7 @@ from app.application.exceptions.groups import (
 )
 from app.application.ports.objects.attachments import AttachmentVerifierProtocol
 from app.application.ports.persistence.repositories.group_commands import (
-    GroupMessageRepositoryProtocol,
+    GroupSendRepositoryProtocol,
 )
 from app.domain.policies.message_posting import MessagePostingPolicy
 from app.domain.value_objects.client_message_id import ClientMessageId
@@ -27,7 +27,7 @@ from app.domain.value_objects.message_send_key import MessageSendKey
 class SendGroupMessageHandler:
     def __init__(
         self,
-        groups: GroupMessageRepositoryProtocol,
+        groups: GroupSendRepositoryProtocol,
         clock: Callable[[], datetime],
         ids: Callable[[], UUID],
         attachments: AttachmentVerifierProtocol,

@@ -49,6 +49,7 @@ class RenameGroupDialogHandler:
             snapshot = await self._groups.get_by_id(command.dialog_id)
             if snapshot is None:
                 raise DialogNotFoundError(command.dialog_id)
+            snapshot.dialog.require_can_read(command.actor_id)
 
             try:
                 accepted = await self._groups.get_metadata_result(

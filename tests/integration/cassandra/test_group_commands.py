@@ -16,10 +16,10 @@ from app.application.ports.persistence.models import GroupCreationIntent
 from app.domain.aggregates.group_dialog import GroupDialog
 from app.domain.exceptions.groups import GroupMemberLimitExceededError
 from app.domain.value_objects.group_title import GroupTitle
-from app.infrastructure.persistence.cassandra.group_commands import (
+from app.infrastructure.persistence.cassandra.repositories.group_commands import (
     CassandraGroupCommands,
 )
-from app.infrastructure.persistence.cassandra.migrations import (
+from app.infrastructure.persistence.cassandra.schema.runner import (
     SchemaChecksumMismatchError,
     migrate,
 )
@@ -32,7 +32,7 @@ async def test_cqltrack_status_rollback_and_remigrate_preserve_version_history(
     unmigrated_cassandra_session,
     tmp_path,
 ):
-    from app.infrastructure.persistence.cassandra.migrations import MigrationRunner
+    from app.infrastructure.persistence.cassandra.schema.runner import MigrationRunner
 
     cassandra_session = unmigrated_cassandra_session
     (tmp_path / "V001__migration_probe.cql").write_text(
@@ -74,7 +74,7 @@ async def test_cqltrack_status_rollback_and_remigrate_preserve_version_history(
 async def test_parallel_migration_process_cannot_enter_persistent_lock(
     cassandra_session,
 ):
-    from app.infrastructure.persistence.cassandra.migrations import MigrationRunner
+    from app.infrastructure.persistence.cassandra.schema.runner import MigrationRunner
 
     runner = MigrationRunner(cassandra_session)
     environment = os.environ | {
@@ -118,7 +118,7 @@ async def test_parallel_migration_process_cannot_enter_persistent_lock(
 
 @pytest.mark.asyncio
 async def test_cqltrack_diff_reports_real_column_drift(cassandra_session):
-    from app.infrastructure.persistence.cassandra.migrations import MigrationRunner
+    from app.infrastructure.persistence.cassandra.schema.runner import MigrationRunner
 
     target = "messages_diff_" + uuid7().hex
     cassandra_session.execute(

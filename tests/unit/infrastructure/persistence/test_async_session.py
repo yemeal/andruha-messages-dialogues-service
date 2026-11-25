@@ -4,7 +4,7 @@ from threading import Thread
 import pytest
 from cassandra import OperationTimedOut
 
-from app.infrastructure.persistence.cassandra.async_session import (
+from app.infrastructure.persistence.cassandra.driver.async_session import (
     AsyncCassandraSession,
     CassandraSessionClosedError,
     await_response,

@@ -12,6 +12,7 @@
 | `dialogues/create_saved` | `CreateSavedDialogCommand` / `CreateSavedDialogHandler` | `CreateSavedDialogResult` |
 | `groups/add_member` | `AddGroupMemberCommand` / `AddGroupMemberHandler` | `GroupDialogDTO` |
 | `groups/remove_member` | `RemoveGroupMemberCommand` / `RemoveGroupMemberHandler` | `GroupDialogDTO` |
+| `groups/leave_group` | `LeaveGroupCommand` / `LeaveGroupHandler` | `GroupDialogDTO` |
 | `groups/send_message` | `SendGroupMessageCommand` / `SendGroupMessageHandler` | `SendGroupMessageResult` |
 | `groups/advance_receipt` | `AdvanceGroupReceiptCommand` / `AdvanceGroupReceiptHandler` | `AdvanceGroupReceiptResult` |
 
@@ -23,6 +24,20 @@ result = await handler(CreateDirectDialogCommand(actor_id=actor_id, peer_id=peer
 
 `actor_id` поступает из проверенного principal. Handler не проверяет JWT,
 не выбирает HTTP-статус и не подтверждает Kafka offset.
+
+## Запросы на чтение
+
+В `queries/<область>/<сценарий>/query.py` запрос наследует неизменяемый
+`BaseQuery[ResultT]` из `queries/base.py`. В `handler.py` расположен
+обработчик с асинхронным `__call__`.
+Для результата, специфичного для сценария, рядом расположен `result.py`.
+Например, [чтение истории](queries/dialogues/get_message_history/handler.py)
+возвращает сообщения и верхнюю позицию страницы. Роутер кодирует её в HTTP-курсор.
+
+В `queries/dialogues/` находятся чтение карточки, списка, истории, одного
+сообщения и событий sync. Запрос типа диалога проверяет доступ к Direct или
+Saved перед чтением и выбором команды отправки. В `queries/groups/` обработчик
+читает актуальный состав группы и проверяет права перед выдачей её состояния.
 
 ## Каноническое создание
 

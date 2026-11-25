@@ -12,12 +12,18 @@ from app.application.exceptions.dialogues import (
     UserNotRegisteredError,
 )
 from app.application.exceptions.groups import (
+    ConcurrentModificationError,
     DialogNotFoundError,
+    GroupCreationConflictError,
+    GroupMembershipConflictError,
+    GroupMetadataConflictError,
+    GroupOwnershipConflictError,
     MessageNotFoundError,
     MessageSendConflictError,
 )
 from app.domain.exceptions.base import DomainError
 from app.domain.exceptions.dialogues import NotDialogParticipantError
+from app.domain.exceptions.groups import CannotRemoveOwnerError
 from app.infrastructure.bootstrap.messaging import AttachmentsUnavailableError
 from app.infrastructure.security.cursors import ExpiredCursorError, InvalidCursorError
 
@@ -29,6 +35,7 @@ def install_errors(app: FastAPI) -> None:
             error,
             (
                 StorageUnavailableError,
+                ConcurrentModificationError,
                 IdentityUnavailableError,
                 ProjectionUnavailableError,
                 DialogProjectionsIncompleteError,
@@ -44,6 +51,32 @@ def install_errors(app: FastAPI) -> None:
             (DialogNotFoundError, MessageNotFoundError, NotDialogParticipantError),
         ):
             code, detail, status = "not_found", "resource not found", 404
+        elif isinstance(error, GroupCreationConflictError):
+            code, detail, status = (
+                "group_create_conflict",
+                "creation key already used",
+                409,
+            )
+        elif isinstance(error, CannotRemoveOwnerError):
+            code, detail, status = (
+                "owner_protected",
+                "group owner cannot be removed",
+                409,
+            )
+        elif isinstance(
+            error, (GroupMetadataConflictError, GroupOwnershipConflictError)
+        ):
+            code, detail, status = (
+                "group_command_conflict",
+                "command key already used",
+                409,
+            )
+        elif isinstance(error, GroupMembershipConflictError):
+            code, detail, status = (
+                "membership_conflict",
+                "membership key already used",
+                409,
+            )
         elif isinstance(error, MessageSendConflictError):
             code, detail, status = "send_conflict", "send identity already used", 409
         elif isinstance(error, UserNotRegisteredError):
@@ -75,11 +108,16 @@ def install_errors(app: FastAPI) -> None:
         )
 
     for error_type in (
+        ConcurrentModificationError,
+        GroupMembershipConflictError,
+        GroupMetadataConflictError,
+        GroupOwnershipConflictError,
         StorageUnavailableError,
         IdentityUnavailableError,
         ProjectionUnavailableError,
         DialogProjectionsIncompleteError,
         DialogNotFoundError,
+        GroupCreationConflictError,
         MessageNotFoundError,
         MessageSendConflictError,
         UserNotRegisteredError,

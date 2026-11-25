@@ -141,6 +141,16 @@ class GroupReceiptRepositoryProtocol(GroupCommitRepositoryProtocol, Protocol):
         ...
 
 
+class GroupSendRepositoryProtocol(GroupRevisionRepositoryProtocol, Protocol):
+    async def get_sent_message(
+        self, dialog_id: UUID, send_key: MessageSendKey, *, at_revision: int
+    ) -> Message | None: ...
+
+    async def try_commit(
+        self, expected: GroupSnapshot, mutation: Message | None, *, command_id: UUID
+    ) -> bool: ...
+
+
 class GroupMessageRepositoryProtocol(GroupCommitRepositoryProtocol, Protocol):
     async def get_message_by_id(
         self, dialog_id: UUID, message_id: UUID, *, at_revision: int

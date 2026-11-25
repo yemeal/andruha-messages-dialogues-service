@@ -12,8 +12,10 @@ from app.application.ports.persistence.models import CanonicalDialog
 from app.domain.aggregates.direct_dialog import DirectDialog
 from app.domain.aggregates.saved_dialog import SavedDialog
 from app.domain.value_objects.direct_participants import DirectParticipants
-from app.infrastructure.persistence.cassandra.async_session import AsyncCassandraSession
-from app.infrastructure.persistence.cassandra.statements import (
+from app.infrastructure.persistence.cassandra.driver.async_session import (
+    AsyncCassandraSession,
+)
+from app.infrastructure.persistence.cassandra.driver.statements import (
     DRIVER_ERRORS,
     conditional_write,
     serial_read,
@@ -75,7 +77,8 @@ class _UniqueDialogs[T: DirectDialog | SavedDialog]:
         result = await self._session.execute(
             serial_read(
                 "SELECT command_kind, payload FROM canonical_rows "
-                "WHERE dialog_id=%s AND row_key='state'"
+                "WHERE dialog_id=%s AND row_key='state'",
+                partition=dialog_id,
             ),
             (dialog_id,),
             timeout=self._timeout,
@@ -88,12 +91,13 @@ class _UniqueDialogs[T: DirectDialog | SavedDialog]:
     async def _materialize(self, dialog: T) -> None:
         # Confirm the durable row even when the INSERT response is unknown.
         with suppress(*DRIVER_ERRORS):
-            await self._session.execute(
+            page = await self._session.execute(
                 conditional_write(
                     "INSERT INTO canonical_rows "
                     "(dialog_id, row_key, revision, last_position, pending_count, "
                     "payload, command_kind, intent, result) "
-                    "VALUES (%s, 'state', 1, 0, 0, %s, %s, '{}', %s) IF NOT EXISTS"
+                    "VALUES (%s, 'state', 1, 0, 0, %s, %s, '{}', %s) IF NOT EXISTS",
+                    partition=dialog.id,
                 ),
                 (
                     dialog.id,
@@ -103,7 +107,11 @@ class _UniqueDialogs[T: DirectDialog | SavedDialog]:
                 ),
                 timeout=self._timeout,
             )
-        head = await self._head(dialog.id)
+            if page.was_applied:
+                return
+        self._check_head(await self._head(dialog.id), dialog)
+
+    def _check_head(self, head: _Head | None, dialog: T) -> None:
         if (
             head is None
             or head.command_kind != self._kind
@@ -119,7 +127,11 @@ class _UniqueDialogs[T: DirectDialog | SavedDialog]:
             or self._identity(dialog) != key
         ):
             raise StorageUnavailableError("Dialog creation record is inconsistent")
-        await self._materialize(dialog)
+        head = await self._head(dialog.id)
+        if head is None:
+            await self._materialize(dialog)
+        else:
+            self._check_head(head, dialog)
         return dialog
 
     async def _get_by_key(self, key: str) -> T | None:
@@ -153,6 +165,7 @@ class _UniqueDialogs[T: DirectDialog | SavedDialog]:
 
     async def create_or_get(self, candidate: T) -> CanonicalDialog[T]:
         async def create() -> CanonicalDialog[T]:
+            key = self._identity(candidate)
             created = False
             with suppress(*DRIVER_ERRORS):
                 result = await self._session.execute(
@@ -162,7 +175,7 @@ class _UniqueDialogs[T: DirectDialog | SavedDialog]:
                         "VALUES (%s, %s, %s, %s) IF NOT EXISTS"
                     ),
                     (
-                        self._identity(candidate),
+                        key,
                         candidate.id,
                         self._kind,
                         candidate.model_dump_json(),
@@ -170,12 +183,13 @@ class _UniqueDialogs[T: DirectDialog | SavedDialog]:
                     timeout=self._timeout,
                 )
                 created = result.was_applied
-            record = await self._creation(self._identity(candidate))
+            if created:
+                await self._materialize(candidate)
+                return CanonicalDialog(candidate, created=True)
+            record = await self._creation(key)
             if record is None:
                 raise StorageUnavailableError("Dialog creation outcome is unknown")
-            return CanonicalDialog(
-                await self._restore(record, self._identity(candidate)), created=created
-            )
+            return CanonicalDialog(await self._restore(record, key), created=False)
 
         try:
             return await create()

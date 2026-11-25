@@ -18,21 +18,23 @@ from cqltrack.exceptions import ChecksumMismatch
 from cqltrack.parser import Migration, parse_filename, scan_directory
 from pydantic import BaseModel, Field, field_validator
 
-from app.infrastructure.persistence.cassandra.async_session import AsyncCassandraSession
-from app.infrastructure.persistence.cassandra.migration_schema import (
-    MigrationSession,
-    validate_keyspace,
+from app.infrastructure.persistence.cassandra.driver.async_session import (
+    AsyncCassandraSession,
 )
-from app.infrastructure.persistence.cassandra.migration_schema import (
-    SchemaAgreementError as SchemaAgreementError,
-)
-from app.infrastructure.persistence.cassandra.statements import (
+from app.infrastructure.persistence.cassandra.driver.statements import (
     DRIVER_ERRORS,
     conditional_write,
     serial_read,
+    validate_keyspace,
+)
+from app.infrastructure.persistence.cassandra.schema.metadata import (
+    MigrationSession,
+)
+from app.infrastructure.persistence.cassandra.schema.metadata import (
+    SchemaAgreementError as SchemaAgreementError,
 )
 
-SCHEMA = Path(__file__).with_name("schema")
+SCHEMA = Path(__file__).parent
 GUARD_TABLE = "andruha_schema_lock"
 MAX_MIGRATIONS = 1000
 SchemaChecksumMismatchError = ChecksumMismatch

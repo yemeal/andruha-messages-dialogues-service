@@ -6,7 +6,7 @@ from functools import wraps
 from pydantic import BaseModel, ValidationError
 
 from app.application.exceptions.dependencies import StorageUnavailableError
-from app.infrastructure.persistence.cassandra.statements import DRIVER_ERRORS
+from app.infrastructure.persistence.cassandra.driver.statements import DRIVER_ERRORS
 
 
 class PayloadRow(BaseModel):

@@ -13,7 +13,9 @@ from app.domain.aggregates.direct_dialog import DirectDialog
 from app.domain.value_objects.client_message_id import ClientMessageId
 from app.domain.value_objects.direct_participants import DirectParticipants
 from app.domain.value_objects.message_send_key import MessageSendKey
-from app.infrastructure.persistence.cassandra.dialogues import CassandraDirectDialogs
+from app.infrastructure.persistence.cassandra.repositories.dialogues import (
+    CassandraDirectDialogs,
+)
 
 NOW = datetime(2026, 11, 17, tzinfo=UTC)
 
@@ -25,7 +27,9 @@ class NoAttachments:
 
 @pytest.mark.asyncio
 async def test_direct_send_is_durable_and_replays_same_identity(cassandra_session):
-    from app.infrastructure.persistence.cassandra.messages import CassandraMessages
+    from app.infrastructure.persistence.cassandra.repositories.messages import (
+        CassandraMessages,
+    )
 
     sender, recipient = uuid7(), uuid7()
     dialogs = CassandraDirectDialogs(cassandra_session)

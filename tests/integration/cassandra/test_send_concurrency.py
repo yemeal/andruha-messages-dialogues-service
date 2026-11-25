@@ -12,11 +12,13 @@ from app.domain.value_objects.client_message_id import ClientMessageId
 from app.domain.value_objects.direct_participants import DirectParticipants
 from app.domain.value_objects.message_content import MessageContent
 from app.domain.value_objects.message_position import MessagePosition
-from app.infrastructure.persistence.cassandra.dialogues import (
+from app.infrastructure.persistence.cassandra.repositories.dialogues import (
     CassandraDirectDialogs,
     CassandraSavedDialogs,
 )
-from app.infrastructure.persistence.cassandra.messages import CassandraMessages
+from app.infrastructure.persistence.cassandra.repositories.messages import (
+    CassandraMessages,
+)
 
 NOW = datetime(2026, 11, 17, tzinfo=UTC)
 

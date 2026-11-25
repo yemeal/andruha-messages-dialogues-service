@@ -86,6 +86,7 @@ class CreateGroupDialogHandler:
         if snapshot is None:
             raise StorageUnavailableError("Accepted group is not available")
         group = snapshot.dialog
+        group.require_can_read(command.actor_id)
         projection_users = (
             group.owner_id,
             *(uid for uid in sorted(group.members) if uid != group.owner_id),

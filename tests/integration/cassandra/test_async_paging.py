@@ -3,7 +3,9 @@ import asyncio
 import pytest
 from cassandra.query import SimpleStatement
 
-from app.infrastructure.persistence.cassandra.async_session import AsyncCassandraSession
+from app.infrastructure.persistence.cassandra.driver.async_session import (
+    AsyncCassandraSession,
+)
 
 
 @pytest.mark.asyncio

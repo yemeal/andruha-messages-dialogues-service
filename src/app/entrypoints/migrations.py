@@ -7,8 +7,10 @@ from dataclasses import asdict
 
 from cqltrack.config import Config
 
-from app.infrastructure.persistence.cassandra.connection import cassandra_connection
-from app.infrastructure.persistence.cassandra.migrations import MigrationRunner
+from app.infrastructure.persistence.cassandra.driver.connection import (
+    cassandra_connection,
+)
+from app.infrastructure.persistence.cassandra.schema.runner import MigrationRunner
 
 
 async def run(arguments: argparse.Namespace) -> None:

@@ -20,7 +20,7 @@ from app.domain.value_objects.message_send_key import MessageSendKey
 
 
 class MessageEditingGroupsWrapper:
-    """Обертка над fixture groups с реализацией get_message_by_id и CAS-редактирования сообщений."""
+    """Добавляет к тестовому репозиторию групп чтение и условную запись правок."""
 
     def __init__(self, groups) -> None:
         self._groups = groups

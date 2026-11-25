@@ -21,9 +21,21 @@ class UserReadsProtocol(Protocol):
     ) -> DialogSummary | None: ...
 
     async def sync(
-        self, user_id: UUID, *, after: int, through: int | None, limit: int
+        self,
+        user_id: UUID,
+        *,
+        after: int,
+        through: int | None,
+        limit: int,
+        include_groups: bool = False,
     ) -> SyncBatch: ...
 
     async def dialogs(
-        self, user_id: UUID, *, after: int, through: int | None, limit: int
+        self,
+        user_id: UUID,
+        *,
+        after: int,
+        through: int | None,
+        limit: int,
+        include_groups: bool = False,
     ) -> DialogBatch: ...
