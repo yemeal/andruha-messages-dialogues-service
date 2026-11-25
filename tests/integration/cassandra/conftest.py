@@ -8,7 +8,7 @@ from cassandra.cluster import EXEC_PROFILE_DEFAULT, Cluster, ExecutionProfile
 from cassandra.policies import DCAwareRoundRobinPolicy
 from cassandra.query import dict_factory
 
-from app.infrastructure.persistence.cassandra.migrations import migrate
+from app.infrastructure.persistence.cassandra.schema.runner import migrate
 
 
 @pytest.fixture

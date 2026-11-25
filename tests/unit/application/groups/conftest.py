@@ -32,7 +32,7 @@ from app.domain.value_objects.object_id import ObjectId
 
 
 class ConditionalGroups:
-    """Симуляция атомарного порта; не адаптер Cassandra."""
+    """Имитация группового репозитория с атомарной проверкой ревизии."""
 
     def __init__(self, group: GroupDialog) -> None:
         self.current = GroupSnapshot(dialog=group, revision=1, last_position=0)

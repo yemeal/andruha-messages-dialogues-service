@@ -1,11 +1,20 @@
 """Versioned text messaging API; the actor always comes from the verified JWT."""
 
 from datetime import datetime
-from typing import Annotated, Self
+from typing import Annotated, Literal, Self
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
-from pydantic import BaseModel, ConfigDict, Field
+from fastapi import (
+    APIRouter,
+    Body,
+    Depends,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+)
+from pydantic import UUID7, BaseModel, ConfigDict, Field
 from pydantic.alias_generators import to_camel
 
 from app.application.commands.dialogues.create_direct.command import (
@@ -20,10 +29,39 @@ from app.application.commands.dialogues.send_direct_message.command import (
 from app.application.commands.dialogues.send_saved_message.command import (
     SendSavedMessageCommand,
 )
+from app.application.commands.groups.add_member.command import AddGroupMemberCommand
+from app.application.commands.groups.create_group.command import (
+    CreateGroupDialogCommand,
+)
+from app.application.commands.groups.leave_group.command import LeaveGroupCommand
+from app.application.commands.groups.remove_member.command import (
+    RemoveGroupMemberCommand,
+)
+from app.application.commands.groups.rename import RenameGroupDialogCommand
+from app.application.commands.groups.send_message.command import SendGroupMessageCommand
+from app.application.commands.groups.transfer_ownership import (
+    TransferGroupOwnershipCommand,
+)
+from app.application.dto.groups import GroupDialogDTO
 from app.application.dto.messages import MessageDTO
 from app.application.dto.reading import DialogSummary
-from app.domain.aggregates.direct_dialog import DirectDialog
-from app.domain.limits import MAX_MESSAGE_TEXT_LENGTH
+from app.application.ports.persistence.repositories.dialog_lookup import DialogKind
+from app.application.queries.dialogues.get_dialog_by_id.query import GetDialogByIdQuery
+from app.application.queries.dialogues.get_dialog_kind.query import GetDialogKindQuery
+from app.application.queries.dialogues.get_dialog_list.query import GetDialogListQuery
+from app.application.queries.dialogues.get_message_by_id.query import (
+    GetMessageByIdQuery,
+)
+from app.application.queries.dialogues.get_message_history.query import (
+    GetMessageHistoryQuery,
+)
+from app.application.queries.dialogues.get_sync_events.query import GetSyncEventsQuery
+from app.application.queries.groups.get_group_by_id.query import GetGroupByIdQuery
+from app.domain.limits import (
+    MAX_GROUP_MEMBERS,
+    MAX_GROUP_TITLE_LENGTH,
+    MAX_MESSAGE_TEXT_LENGTH,
+)
 from app.infrastructure.bootstrap.messaging import MessagingRuntime
 from app.infrastructure.persistence.cassandra.limits import MAX_PAGE_SIZE
 from app.infrastructure.security.access_tokens import InvalidAccessTokenError
@@ -39,6 +77,49 @@ class HTTPModel(BaseModel):
 
 class CreateDirectRequest(HTTPModel):
     peer_id: UUID
+
+
+class CreateGroupRequest(HTTPModel):
+    title: str
+    initial_member_ids: tuple[UUID, ...] = Field(
+        default=(), max_length=MAX_GROUP_MEMBERS
+    )
+
+
+class AddMemberRequest(HTTPModel):
+    user_id: UUID
+
+
+class RenameGroupRequest(HTTPModel):
+    title: str = Field(min_length=1, max_length=MAX_GROUP_TITLE_LENGTH)
+
+
+class TransferOwnershipRequest(HTTPModel):
+    new_owner_id: UUID
+
+
+class GroupResponse(HTTPModel):
+    dialog_id: UUID
+    kind: Literal["GROUP"]
+    title: str
+    owner_id: UUID
+    participant_ids: tuple[UUID, ...]
+    version: int
+    avatar_object_id: UUID | None
+    created_at: datetime
+
+    @classmethod
+    def from_dto(cls, group: GroupDialogDTO) -> Self:
+        return cls(
+            dialog_id=group.id,
+            kind="GROUP",
+            title=group.title,
+            owner_id=group.owner_id,
+            participant_ids=group.members,
+            version=group.version,
+            avatar_object_id=group.avatar_object_id,
+            created_at=group.created_at,
+        )
 
 
 class SendTextRequest(HTTPModel):
@@ -98,6 +179,20 @@ class DialogResponse(HTTPModel):
         )
 
 
+class MemberProfileResponse(HTTPModel):
+    user_id: UUID
+    display_name: str
+    avatar_key: str | None
+
+
+class GroupCardResponse(DialogResponse):
+    group: GroupResponse
+
+
+class GroupDetailResponse(GroupCardResponse):
+    profiles: tuple[MemberProfileResponse, ...]
+
+
 class CreatedResponse(HTTPModel):
     dialog: DialogResponse
     created: bool
@@ -113,7 +208,7 @@ class HistoryResponse(HTTPModel):
 
 
 class DialogsResponse(HTTPModel):
-    items: tuple[DialogResponse, ...]
+    items: tuple[GroupCardResponse | DialogResponse, ...]
     next_cursor: str | None
 
 
@@ -159,6 +254,128 @@ def get_actor(
 Actor = Annotated[UUID, Depends(get_actor)]
 Limit = Annotated[int, Query(ge=1, le=MAX_PAGE_SIZE)]
 Cursor = Annotated[str | None, Query(max_length=2048)]
+View = Literal["v1", "groups-v1"]
+
+
+@router.post("/groups", response_model=GroupResponse)
+async def create_group(
+    body: CreateGroupRequest,
+    actor: Actor,
+    runtime: Runtime,
+    idempotency_key: Annotated[UUID7, Header(alias="Idempotency-Key")],
+) -> GroupResponse:
+    await runtime.create_group(
+        CreateGroupDialogCommand(
+            command_id=idempotency_key,
+            actor_id=actor,
+            title=body.title,
+            initial_member_ids=body.initial_member_ids,
+        )
+    )
+    return await current_group(runtime, actor, idempotency_key)
+
+
+@router.post("/{dialog_id}/members", response_model=GroupResponse)
+async def add_member(
+    dialog_id: UUID,
+    body: AddMemberRequest,
+    actor: Actor,
+    runtime: Runtime,
+    idempotency_key: Annotated[UUID7, Header(alias="Idempotency-Key")],
+) -> GroupResponse:
+    await runtime.add_group_member(
+        AddGroupMemberCommand(
+            command_id=idempotency_key,
+            actor_id=actor,
+            dialog_id=dialog_id,
+            user_id=body.user_id,
+        )
+    )
+    return await current_group(runtime, actor, dialog_id)
+
+
+@router.delete(
+    "/{dialog_id}/members/{user_id}", status_code=204, response_class=Response
+)
+async def remove_member(
+    dialog_id: UUID,
+    user_id: UUID,
+    actor: Actor,
+    runtime: Runtime,
+    idempotency_key: Annotated[UUID7, Header(alias="Idempotency-Key")],
+) -> Response:
+    await runtime.remove_group_member(
+        RemoveGroupMemberCommand(
+            dialog_id=dialog_id,
+            user_id=user_id,
+            actor_id=actor,
+            command_id=idempotency_key,
+        )
+    )
+    return Response(status_code=204)
+
+
+@router.post("/{dialog_id}/leave", status_code=204, response_class=Response)
+async def leave_group(
+    dialog_id: UUID,
+    actor: Actor,
+    runtime: Runtime,
+    idempotency_key: Annotated[UUID7, Header(alias="Idempotency-Key")],
+    body: Annotated[None, Body()] = None,
+) -> Response:
+    await runtime.leave_group(
+        LeaveGroupCommand(
+            dialog_id=dialog_id, actor_id=actor, command_id=idempotency_key
+        )
+    )
+    return Response(status_code=204)
+
+
+@router.patch("/{dialog_id}/group", response_model=GroupResponse)
+async def rename_group(
+    dialog_id: UUID,
+    body: RenameGroupRequest,
+    actor: Actor,
+    runtime: Runtime,
+    idempotency_key: Annotated[UUID7, Header(alias="Idempotency-Key")],
+) -> GroupResponse:
+    await runtime.rename_group(
+        RenameGroupDialogCommand(
+            command_id=idempotency_key,
+            actor_id=actor,
+            dialog_id=dialog_id,
+            new_title=body.title,
+        )
+    )
+    return await current_group(runtime, actor, dialog_id)
+
+
+@router.post("/{dialog_id}/ownership", response_model=GroupResponse)
+async def transfer_ownership(
+    dialog_id: UUID,
+    body: TransferOwnershipRequest,
+    actor: Actor,
+    runtime: Runtime,
+    idempotency_key: Annotated[UUID7, Header(alias="Idempotency-Key")],
+) -> GroupResponse:
+    await runtime.transfer_ownership(
+        TransferGroupOwnershipCommand(
+            command_id=idempotency_key,
+            actor_id=actor,
+            dialog_id=dialog_id,
+            new_owner_id=body.new_owner_id,
+        )
+    )
+    return await current_group(runtime, actor, dialog_id)
+
+
+async def current_group(
+    runtime: MessagingRuntime, actor: UUID, dialog_id: UUID
+) -> GroupResponse:
+    group = await runtime.get_group_by_id(
+        GetGroupByIdQuery(actor_id=actor, dialog_id=dialog_id)
+    )
+    return GroupResponse.from_dto(group)
 
 
 @router.post("/direct", response_model=CreatedResponse)
@@ -169,7 +386,9 @@ async def create_direct(
         CreateDirectDialogCommand(actor_id=actor, peer_id=body.peer_id)
     )
     response.status_code = 201 if result.created else 200
-    dialog = await runtime.queries.detail(actor, result.dialog.id)
+    dialog = await runtime.get_dialog_by_id(
+        GetDialogByIdQuery(actor_id=actor, dialog_id=result.dialog.id)
+    )
     return CreatedResponse(
         dialog=DialogResponse.from_dto(dialog), created=result.created
     )
@@ -181,7 +400,9 @@ async def create_saved(
 ) -> CreatedResponse:
     result = await runtime.create_saved(CreateSavedDialogCommand(actor_id=actor))
     response.status_code = 201 if result.created else 200
-    dialog = await runtime.queries.detail(actor, result.dialog.id)
+    dialog = await runtime.get_dialog_by_id(
+        GetDialogByIdQuery(actor_id=actor, dialog_id=result.dialog.id)
+    )
     return CreatedResponse(
         dialog=DialogResponse.from_dto(dialog), created=result.created
     )
@@ -194,20 +415,21 @@ async def sync(
     response: Response,
     cursor: Cursor = None,
     limit: Limit = 50,
+    view: View = "v1",
 ) -> SyncResponse:
     response.headers["Cache-Control"] = "no-store"
-    decoded = (
-        runtime.cursors.decode(cursor, actor, "sync:sequence:asc") if cursor else None
+    scope = "sync:sequence:asc" if view == "v1" else "sync:sequence:asc:groups-v1"
+    decoded = runtime.cursors.decode(cursor, actor, scope) if cursor else None
+    batch = await runtime.get_sync_events(
+        GetSyncEventsQuery(
+            actor_id=actor,
+            after=decoded.after if decoded else 0,
+            through=decoded.through if decoded else None,
+            limit=limit,
+            include_groups=view == "groups-v1",
+        )
     )
-    batch = await runtime.views.sync(
-        actor,
-        after=decoded.after if decoded else 0,
-        through=decoded.through if decoded else None,
-        limit=limit,
-    )
-    after = (
-        batch.items[-1].sequence if batch.items else (decoded.after if decoded else 0)
-    )
+    after = batch.scanned_through
     more = after < batch.through
     return SyncResponse(
         items=tuple(
@@ -224,7 +446,7 @@ async def sync(
         ),
         cursor=runtime.cursors.encode(
             actor,
-            "sync:sequence:asc",
+            scope,
             after=after,
             through=batch.through if more else None,
         ),
@@ -234,42 +456,100 @@ async def sync(
 
 @router.get("/", response_model=DialogsResponse)
 async def dialogs(
-    actor: Actor, runtime: Runtime, cursor: Cursor = None, limit: Limit = 50
+    actor: Actor,
+    runtime: Runtime,
+    cursor: Cursor = None,
+    limit: Limit = 50,
+    view: View = "v1",
 ) -> DialogsResponse:
-    decoded = (
-        runtime.cursors.decode(cursor, actor, "dialogs:created:asc") if cursor else None
-    )
-    batch = await runtime.views.dialogs(
-        actor,
-        after=decoded.after if decoded else 0,
-        through=decoded.through if decoded else None,
-        limit=limit,
+    scope = "dialogs:created:asc" if view == "v1" else "dialogs:created:asc:groups-v1"
+    decoded = runtime.cursors.decode(cursor, actor, scope) if cursor else None
+    batch = await runtime.get_dialog_list(
+        GetDialogListQuery(
+            actor_id=actor,
+            after=decoded.after if decoded else 0,
+            through=decoded.through if decoded else None,
+            limit=limit,
+            include_groups=view == "groups-v1",
+        )
     )
     more = batch.through < batch.upper
+    items: list[GroupCardResponse | DialogResponse] = []
+    for item in batch.items:
+        card = DialogResponse.from_dto(item)
+        if item.group is not None:
+            items.append(
+                GroupCardResponse(
+                    **card.model_dump(), group=GroupResponse.from_dto(item.group)
+                )
+            )
+        else:
+            items.append(card)
     return DialogsResponse(
-        items=tuple(DialogResponse.from_dto(item) for item in batch.items),
+        items=tuple(items),
         next_cursor=runtime.cursors.encode(
-            actor, "dialogs:created:asc", after=batch.through, through=batch.upper
+            actor, scope, after=batch.through, through=batch.upper
         )
         if more
         else None,
     )
 
 
-@router.get("/{dialog_id}", response_model=DialogResponse)
-async def dialog(dialog_id: UUID, actor: Actor, runtime: Runtime) -> DialogResponse:
-    value = await runtime.queries.detail(actor, dialog_id)
-    return DialogResponse.from_dto(value)
+@router.get("/{dialog_id}", response_model=GroupDetailResponse | DialogResponse)
+async def dialog(
+    dialog_id: UUID,
+    actor: Actor,
+    runtime: Runtime,
+    response: Response,
+    authorization: Annotated[str | None, Header()] = None,
+    view: View = "v1",
+) -> DialogResponse:
+    value = await runtime.get_dialog_by_id(
+        GetDialogByIdQuery(actor_id=actor, dialog_id=dialog_id)
+    )
+    card = DialogResponse.from_dto(value)
+    if view == "groups-v1" and value.group is not None:
+        response.headers["Cache-Control"] = "private, no-store"
+        group = GroupResponse.from_dto(value.group)
+        profiles = (
+            await runtime.profiles.read(group.participant_ids, authorization)
+            if runtime.profiles and authorization
+            else ()
+        )
+        # Profile IO may overlap a removal. Resolve access again before returning.
+        if runtime.profiles and authorization:
+            group = await current_group(runtime, actor, dialog_id)
+        return GroupDetailResponse(
+            **(card.model_dump() | {"participant_ids": group.participant_ids}),
+            group=group,
+            profiles=tuple(
+                MemberProfileResponse.model_validate(profile, from_attributes=True)
+                for profile in profiles
+                if profile.user_id in group.participant_ids
+            ),
+        )
+    return card
 
 
 @router.post("/{dialog_id}/messages", response_model=SentResponse)
 async def send(
     dialog_id: UUID, body: SendTextRequest, actor: Actor, runtime: Runtime
 ) -> SentResponse:
-    value = await runtime.queries.require_dialog(actor, dialog_id)
-    if isinstance(value, DirectDialog):
+    kind = await runtime.get_dialog_kind(
+        GetDialogKindQuery(actor_id=actor, dialog_id=dialog_id)
+    )
+    if kind is DialogKind.DIRECT:
         result = await runtime.send_direct(
             SendDirectMessageCommand(
+                dialog_id=dialog_id,
+                actor_id=actor,
+                client_message_id=body.client_message_id,
+                text=body.text,
+            )
+        )
+    elif kind is DialogKind.GROUP:
+        result = await runtime.send_group(
+            SendGroupMessageCommand(
                 dialog_id=dialog_id,
                 actor_id=actor,
                 client_message_id=body.client_message_id,
@@ -298,18 +578,22 @@ async def history(
 ) -> HistoryResponse:
     scope = f"history:{dialog_id}:position:asc"
     decoded = runtime.cursors.decode(cursor, actor, scope) if cursor else None
-    items, upper = await runtime.queries.history(
-        actor,
-        dialog_id,
-        after=decoded.after if decoded else 0,
-        through=decoded.through if decoded else None,
-        limit=limit,
+    page = await runtime.get_message_history(
+        GetMessageHistoryQuery(
+            actor_id=actor,
+            dialog_id=dialog_id,
+            after=decoded.after if decoded else 0,
+            through=decoded.through if decoded else None,
+            limit=limit,
+        )
     )
-    after = items[-1].position if items else (decoded.after if decoded else 0)
+    after = page.items[-1].position if page.items else (decoded.after if decoded else 0)
     return HistoryResponse(
-        items=tuple(MessageResponse.from_dto(item) for item in items),
-        next_cursor=runtime.cursors.encode(actor, scope, after=after, through=upper)
-        if after < upper
+        items=tuple(MessageResponse.from_dto(item) for item in page.items),
+        next_cursor=runtime.cursors.encode(
+            actor, scope, after=after, through=page.through
+        )
+        if after < page.through
         else None,
     )
 
@@ -319,5 +603,9 @@ async def message(
     dialog_id: UUID, message_id: UUID, actor: Actor, runtime: Runtime
 ) -> MessageResponse:
     return MessageResponse.from_dto(
-        await runtime.queries.point(actor, dialog_id, message_id)
+        await runtime.get_message_by_id(
+            GetMessageByIdQuery(
+                actor_id=actor, dialog_id=dialog_id, message_id=message_id
+            )
+        )
     )

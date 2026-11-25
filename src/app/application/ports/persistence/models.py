@@ -62,6 +62,7 @@ type GroupMutation = GroupDialog | Message | ReceiptWatermark | None
 class MembershipAction(StrEnum):
     ADD = "ADD"
     REMOVE = "REMOVE"
+    LEAVE = "LEAVE"
 
 
 @dataclass(frozen=True)

@@ -3,18 +3,24 @@ from uuid import uuid7
 
 import pytest
 
-from app.application.queries.messages import MessageQueries
+from app.application.queries.dialogues.get_dialog_by_id import (
+    GetDialogByIdHandler,
+    GetDialogByIdQuery,
+)
+from app.application.queries.dialogues.get_dialog_kind import GetDialogKindHandler
 from app.domain.aggregates.direct_dialog import DirectDialog
 from app.domain.aggregates.message import Message
 from app.domain.value_objects.client_message_id import ClientMessageId
 from app.domain.value_objects.direct_participants import DirectParticipants
 from app.domain.value_objects.message_content import MessageContent
 from app.domain.value_objects.message_position import MessagePosition
-from app.infrastructure.persistence.cassandra.dialogues import (
+from app.infrastructure.persistence.cassandra.repositories.dialogues import (
     CassandraDirectDialogs,
     CassandraSavedDialogs,
 )
-from app.infrastructure.persistence.cassandra.messages import CassandraMessages
+from app.infrastructure.persistence.cassandra.repositories.messages import (
+    CassandraMessages,
+)
 
 
 @pytest.mark.asyncio
@@ -39,10 +45,11 @@ async def test_dialog_details_preserve_current_activity_after_creation_replay(
     )
     await messages.save_message(message, idempotency_key=message.send_key)
     await messages.views.ensure_for_user(peer, dialog)
-    queries = MessageQueries(
-        direct, CassandraSavedDialogs(cassandra_session), messages, messages.views
+    get_dialog = GetDialogByIdHandler(
+        GetDialogKindHandler(direct, CassandraSavedDialogs(cassandra_session)),
+        messages.views,
     )
-    result = await queries.detail(peer, dialog.id)
+    result = await get_dialog(GetDialogByIdQuery(actor_id=peer, dialog_id=dialog.id))
     assert result.last_position == 1
     assert result.last_message is not None
     assert result.last_message.id == message.id

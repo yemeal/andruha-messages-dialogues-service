@@ -11,8 +11,12 @@ from app.domain.value_objects.client_message_id import ClientMessageId
 from app.domain.value_objects.direct_participants import DirectParticipants
 from app.domain.value_objects.message_content import MessageContent
 from app.domain.value_objects.message_position import MessagePosition
-from app.infrastructure.persistence.cassandra.dialogues import CassandraDirectDialogs
-from app.infrastructure.persistence.cassandra.messages import CassandraMessages
+from app.infrastructure.persistence.cassandra.repositories.dialogues import (
+    CassandraDirectDialogs,
+)
+from app.infrastructure.persistence.cassandra.repositories.messages import (
+    CassandraMessages,
+)
 
 NOW = datetime(2026, 11, 17, tzinfo=UTC)
 
@@ -67,9 +71,12 @@ async def test_unknown_send_outcome_never_becomes_success_without_durable_confir
         assert await adapter.get_last_position(dialog.id) == 0
     assert fault_used
     monkeypatch.setattr(cassandra_session, "execute_async", native)
-    recovered = await CassandraMessages(cassandra_session).get_by_send_key(
-        candidate.send_key
-    )
+    restarted = CassandraMessages(cassandra_session)
+    if not commit_reaches_cassandra:
+        assert await restarted.get_by_send_key(candidate.send_key) is None
+        assert await restarted.get_last_position(dialog.id) == 0
+        assert await restarted.repair_pending() == 1
+    recovered = await restarted.get_by_send_key(candidate.send_key)
     assert recovered is not None
     assert recovered.id == candidate.id
     assert recovered.position.value == 1

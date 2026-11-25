@@ -6,8 +6,8 @@ import pytest
 from cassandra.cluster import Cluster, Session
 from cqltrack.config import Config
 
-from app.infrastructure.persistence.cassandra import connection
-from app.infrastructure.persistence.cassandra.async_session import (
+from app.infrastructure.persistence.cassandra.driver import connection
+from app.infrastructure.persistence.cassandra.driver.async_session import (
     CassandraSessionClosedError,
 )
 

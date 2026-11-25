@@ -9,7 +9,9 @@ from app.application.exceptions.dependencies import StorageUnavailableError
 from app.domain.aggregates.direct_dialog import DirectDialog
 from app.domain.aggregates.saved_dialog import SavedDialog
 from app.domain.value_objects.direct_participants import DirectParticipants
-from app.infrastructure.persistence.cassandra.dialogues import CassandraSavedDialogs
+from app.infrastructure.persistence.cassandra.repositories.dialogues import (
+    CassandraSavedDialogs,
+)
 
 NOW = datetime(2026, 11, 16, 2, tzinfo=UTC)
 
@@ -19,7 +21,7 @@ async def test_runtime_dialog_creation_does_not_call_synchronous_query_api(
     cassandra_session,
     monkeypatch,
 ):
-    from app.infrastructure.persistence.cassandra.dialogues import (
+    from app.infrastructure.persistence.cassandra.repositories.dialogues import (
         CassandraDirectDialogs,
     )
 
@@ -68,7 +70,7 @@ async def test_concurrent_saved_creation_keeps_one_owner_identity_after_restart(
 async def test_reverse_pair_concurrent_creations_return_one_durable_winner(
     cassandra_session,
 ):
-    from app.infrastructure.persistence.cassandra.dialogues import (
+    from app.infrastructure.persistence.cassandra.repositories.dialogues import (
         CassandraDirectDialogs,
     )
 
@@ -129,7 +131,7 @@ async def test_unknown_creation_outcome_never_returns_unconfirmed_success(
     first_fails,
     original_wins,
 ):
-    from app.infrastructure.persistence.cassandra.dialogues import (
+    from app.infrastructure.persistence.cassandra.repositories.dialogues import (
         CassandraDirectDialogs,
     )
 
@@ -174,10 +176,10 @@ async def test_typed_dialog_repositories_never_return_another_dialog_kind(
     cassandra_session,
 ):
     from app.application.exceptions.groups import GroupCreationConflictError
-    from app.infrastructure.persistence.cassandra.dialogues import (
+    from app.infrastructure.persistence.cassandra.repositories.dialogues import (
         CassandraDirectDialogs,
     )
-    from app.infrastructure.persistence.cassandra.group_commands import (
+    from app.infrastructure.persistence.cassandra.repositories.group_commands import (
         CassandraGroupCommands,
     )
 

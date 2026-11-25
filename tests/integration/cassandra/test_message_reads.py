@@ -7,7 +7,9 @@ from app.domain.aggregates.message import Message
 from app.domain.value_objects.client_message_id import ClientMessageId
 from app.domain.value_objects.message_content import MessageContent
 from app.domain.value_objects.message_position import MessagePosition
-from app.infrastructure.persistence.cassandra.views import CassandraMessageViews
+from app.infrastructure.persistence.cassandra.projections.views import (
+    CassandraMessageViews,
+)
 
 
 @pytest.mark.asyncio

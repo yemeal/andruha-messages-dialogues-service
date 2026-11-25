@@ -1,8 +1,10 @@
 import pytest
 from cassandra import OperationTimedOut
 
-from app.infrastructure.persistence.cassandra.async_session import AsyncCassandraSession
-from app.infrastructure.persistence.cassandra.migrations import (
+from app.infrastructure.persistence.cassandra.driver.async_session import (
+    AsyncCassandraSession,
+)
+from app.infrastructure.persistence.cassandra.schema.runner import (
     MigrationRecoveryRequiredError,
     MigrationRunner,
 )

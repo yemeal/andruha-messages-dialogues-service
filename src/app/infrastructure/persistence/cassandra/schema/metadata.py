@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import re
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from uuid import UUID
@@ -12,10 +11,11 @@ from cassandra.query import SimpleStatement
 from cqltrack.differ import Difference
 from pydantic import BaseModel
 
-from app.infrastructure.persistence.cassandra.async_session import (
+from app.infrastructure.persistence.cassandra.driver.async_session import (
     AsyncCassandraSession,
     QueryPage,
 )
+from app.infrastructure.persistence.cassandra.driver.statements import validate_keyspace
 
 INTERNAL_TABLES = frozenset(
     {"andruha_schema_lock", "cqltrack_history", "cqltrack_lock"}
@@ -24,14 +24,6 @@ INTERNAL_TABLES = frozenset(
 
 class SchemaAgreementError(RuntimeError):
     """Schema convergence was not confirmed before the next DDL statement."""
-
-
-def validate_keyspace(name: object) -> str:
-    if not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,47}", name):
-        raise ValueError(
-            "Keyspace must be a lowercase CQL identifier of at most 48 characters"
-        )
-    return name
 
 
 class _SchemaVersion(BaseModel):

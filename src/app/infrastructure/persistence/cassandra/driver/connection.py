@@ -9,13 +9,14 @@ from contextlib import asynccontextmanager
 from cassandra import ConsistencyLevel
 from cassandra.auth import PlainTextAuthProvider
 from cassandra.cluster import EXEC_PROFILE_DEFAULT, Cluster, ExecutionProfile, Session
-from cassandra.policies import DCAwareRoundRobinPolicy
 from cassandra.query import named_tuple_factory
 from cqltrack.config import Config
 from pydantic import TypeAdapter
 
-from app.infrastructure.persistence.cassandra.async_session import AsyncCassandraSession
-from app.infrastructure.persistence.cassandra.migration_schema import validate_keyspace
+from app.infrastructure.persistence.cassandra.driver.async_session import (
+    AsyncCassandraSession,
+)
+from app.infrastructure.persistence.cassandra.driver.statements import validate_keyspace
 
 PATH_VALUE = TypeAdapter(str | None)
 CONSISTENCIES = {
@@ -71,7 +72,6 @@ def _open_native(config: Config) -> tuple[Cluster, Session]:
         max_schema_agreement_wait=config.schema_agreement_wait,
         execution_profiles={
             EXEC_PROFILE_DEFAULT: ExecutionProfile(
-                load_balancing_policy=DCAwareRoundRobinPolicy(),
                 row_factory=named_tuple_factory,
                 consistency_level=consistency,
                 serial_consistency_level=ConsistencyLevel.SERIAL,

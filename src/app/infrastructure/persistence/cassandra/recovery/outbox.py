@@ -1,6 +1,7 @@
 """Durable event envelopes and lease-fenced publisher claims."""
 
 from collections.abc import Callable
+from contextlib import suppress
 from datetime import datetime
 from uuid import UUID
 
@@ -9,18 +10,33 @@ from cassandra.cluster import Session
 from app.application.exceptions.dependencies import StorageUnavailableError
 from app.application.ports.dto.outbox import OutboxMessage, OutboxStatus
 from app.domain.clock import utc_now
-from app.infrastructure.persistence.cassandra.async_session import AsyncCassandraSession
-from app.infrastructure.persistence.cassandra.limits import WORK_CAPACITY
-from app.infrastructure.persistence.cassandra.records import (
+from app.infrastructure.persistence.cassandra.driver.async_session import (
+    AsyncCassandraSession,
+)
+from app.infrastructure.persistence.cassandra.driver.records import (
     VersionedRow,
     storage_boundary,
 )
-from app.infrastructure.persistence.cassandra.statements import (
+from app.infrastructure.persistence.cassandra.driver.statements import (
     DRIVER_ERRORS,
     conditional_write,
     serial_read,
 )
-from app.infrastructure.persistence.cassandra.work import CassandraWork
+from app.infrastructure.persistence.cassandra.limits import (
+    WORK_CAPACITY,
+    WORK_SCAN_PAGE_SIZE,
+)
+from app.infrastructure.persistence.cassandra.recovery.work import CassandraWork
+
+
+def _require_identity(current: OutboxMessage, message: OutboxMessage) -> None:
+    if (
+        current.payload != message.payload
+        or current.topic != message.topic
+        or current.key != message.key
+        or current.type != message.type
+    ):
+        raise StorageUnavailableError("Event identity conflicts")
 
 
 class CassandraOutbox:
@@ -41,7 +57,8 @@ class CassandraOutbox:
     async def _get(self, event_id: UUID) -> tuple[int, OutboxMessage] | None:
         page = await self.session.execute(
             serial_read(
-                "SELECT revision, payload FROM message_outbox WHERE event_id=%s"
+                "SELECT revision, payload FROM message_outbox WHERE event_id=%s",
+                partition=event_id,
             ),
             (event_id,),
         )
@@ -52,30 +69,27 @@ class CassandraOutbox:
         return record.revision, OutboxMessage.model_validate_json(record.payload)
 
     async def _ensure(self, message: OutboxMessage) -> tuple[int, OutboxMessage]:
-        await self.session.execute(
+        page = await self.session.execute(
             conditional_write(
-                "INSERT INTO message_outbox (event_id, revision, payload) VALUES (%s, 1, %s) IF NOT EXISTS"
+                "INSERT INTO message_outbox (event_id, revision, payload) VALUES (%s, 1, %s) IF NOT EXISTS",
+                partition=message.id,
             ),
             (message.id, message.model_dump_json()),
         )
+        if page.was_applied:
+            return 1, message
         record = await self._get(message.id)
         if record is None:
             raise StorageUnavailableError("Outbox insert outcome is unknown")
-        current = record[1]
-        if (
-            current.payload != message.payload
-            or current.topic != message.topic
-            or current.key != message.key
-            or current.type != message.type
-        ):
-            raise StorageUnavailableError("Event identity conflicts")
+        _require_identity(record[1], message)
         return record
 
     async def _cas(self, revision: int, message: OutboxMessage) -> bool:
         try:
             page = await self.session.execute(
                 conditional_write(
-                    "UPDATE message_outbox SET revision=%s, payload=%s WHERE event_id=%s IF revision=%s"
+                    "UPDATE message_outbox SET revision=%s, payload=%s WHERE event_id=%s IF revision=%s",
+                    partition=message.id,
                 ),
                 (revision + 1, message.model_dump_json(), message.id, revision),
             )
@@ -92,15 +106,13 @@ class CassandraOutbox:
     async def save_messages(self, messages: tuple[OutboxMessage, ...]) -> None:
         for message in messages:
             record = await self._get(message.id)
-            if record is not None and record[1].status in (
-                OutboxStatus.SUCCESS,
-                OutboxStatus.QUARANTINED,
-            ):
-                if record[1].payload != message.payload:
-                    raise StorageUnavailableError("Event identity conflicts")
-                continue
+            if record is not None:
+                _require_identity(record[1], message)
+                if record[1].status in (OutboxStatus.SUCCESS, OutboxStatus.QUARANTINED):
+                    continue
             await self.work.enqueue(str(message.id), message.model_dump_json())
-            await self._ensure(message)
+            if record is None:
+                await self._ensure(message)
 
     @storage_boundary
     async def claim_batch(
@@ -114,9 +126,13 @@ class CassandraOutbox:
         if not 1 <= limit <= WORK_CAPACITY or claim_expires_at <= claimed_at:
             raise ValueError("Invalid outbox claim")
         claimed: list[OutboxMessage] = []
-        for task in await self.work.pending(limit=WORK_CAPACITY):
+        async for task in self.work.iter_pending(
+            limit=WORK_CAPACITY, page_size=min(limit, WORK_SCAN_PAGE_SIZE)
+        ):
             original = OutboxMessage.model_validate_json(task.payload)
-            revision, current = await self._ensure(original)
+            record = await self._get(original.id)
+            revision, current = record or await self._ensure(original)
+            _require_identity(current, original)
             if current.status in (OutboxStatus.SUCCESS, OutboxStatus.QUARANTINED):
                 await self.work.remove(str(current.id), task.payload)
                 continue
@@ -178,7 +194,12 @@ class CassandraOutbox:
                 "last_error_class": error_class,
             }
         )
-        return await self._cas(revision, candidate)
+        applied = await self._cas(revision, candidate)
+        if applied and terminal:
+            # Terminal status is durable; a later claim scan retries failed hint cleanup.
+            with suppress(*DRIVER_ERRORS, StorageUnavailableError):
+                await self.work.remove(str(event_id))
+        return applied
 
     @storage_boundary
     async def finalize_published(

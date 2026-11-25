@@ -20,6 +20,10 @@ from app.application.ports.persistence.models import (
 from app.application.ports.persistence.repositories.group_commands import (
     GroupMembershipRepositoryProtocol,
 )
+from app.application.ports.projections.dialogues import (
+    GroupDepartureEvent,
+    GroupRemovalNotifications,
+)
 
 
 class RemoveGroupMemberHandler:
@@ -28,15 +32,28 @@ class RemoveGroupMemberHandler:
         groups: GroupMembershipRepositoryProtocol,
         clock: Callable[[], datetime],
         *,
+        notifications: GroupRemovalNotifications | None = None,
         max_attempts: int = MAX_GROUP_COMMAND_ATTEMPTS,
     ) -> None:
         if max_attempts < 1:
             raise InvalidGroupCasRetryAttemptsError(max_attempts)
         self._groups = groups
+        self._notifications = notifications
         self._clock = clock
         self._max_attempts = max_attempts
 
     async def __call__(self, command: RemoveGroupMemberCommand) -> GroupDialogDTO:
+        result = await self._accept(command)
+        if self._notifications is not None:
+            await self._notifications.ensure_removal_notice(
+                command.user_id,
+                command.dialog_id,
+                command.command_id,
+                GroupDepartureEvent.REMOVED,
+            )
+        return result
+
+    async def _accept(self, command: RemoveGroupMemberCommand) -> GroupDialogDTO:
         intent = GroupMembershipIntent(
             dialog_id=command.dialog_id,
             actor_id=command.actor_id,
@@ -47,12 +64,19 @@ class RemoveGroupMemberHandler:
             snapshot = await self._groups.get_by_id(command.dialog_id)
             if snapshot is None:
                 raise DialogNotFoundError(command.dialog_id)
+            if command.actor_id != command.user_id:
+                snapshot.dialog.require_can_read(command.actor_id)
             try:
                 accepted = await self._groups.get_membership_result(
                     command.dialog_id, command.command_id, at_revision=snapshot.revision
                 )
             except GroupReadConflictError:
                 continue
+            # Deleting oneself can be retried after losing membership.
+            if command.actor_id not in snapshot.dialog and (
+                accepted is None or accepted.intent != intent
+            ):
+                snapshot.dialog.require_can_read(command.actor_id)
             if accepted is not None:
                 if accepted.intent != intent:
                     raise GroupMembershipConflictError()

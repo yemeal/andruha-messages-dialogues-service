@@ -14,7 +14,7 @@ from app.domain.value_objects.object_id import ObjectId
 
 
 class StaleSendReads:
-    """Первая реплика send-key ещё не догнала прочитанную ревизию группы."""
+    """При первом чтении имитирует отставание реплики ключей отправки."""
 
     def __init__(self, repository) -> None:
         self.repository = repository
