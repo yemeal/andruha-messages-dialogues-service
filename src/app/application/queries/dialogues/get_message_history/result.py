@@ -1,7 +1,7 @@
 from app.application.dto.base import BaseDTO
-from app.application.dto.messages import MessageDTO
+from app.application.dto.messages import MessageSnapshotDTO
 
 
 class GetMessageHistoryResult(BaseDTO):
-    items: tuple[MessageDTO, ...]
+    items: tuple[MessageSnapshotDTO, ...]
     through: int

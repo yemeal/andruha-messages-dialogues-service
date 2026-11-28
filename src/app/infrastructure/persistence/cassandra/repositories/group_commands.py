@@ -15,6 +15,7 @@ from app.application.exceptions.groups import (
     GroupReadConflictError,
 )
 from app.application.ports.persistence.models import (
+    DialogSnapshot,
     GroupCreationAcceptance,
     GroupCreationIntent,
     GroupMembershipAcceptance,
@@ -25,7 +26,9 @@ from app.application.ports.persistence.models import (
     GroupOwnershipIntent,
     GroupSnapshot,
 )
+from app.domain.aggregates.direct_dialog import DirectDialog
 from app.domain.aggregates.group_dialog import GroupDialog
+from app.domain.aggregates.saved_dialog import SavedDialog
 from app.infrastructure.persistence.cassandra.driver.async_session import (
     AsyncCassandraSession,
 )
@@ -80,6 +83,18 @@ class _Acceptance(BaseModel):
     result: str
 
 
+def dialog_from_state(
+    kind: str | None, payload: str
+) -> DirectDialog | SavedDialog | GroupDialog:
+    if kind == "DIRECT":
+        return DirectDialog.model_validate_json(payload)
+    if kind == "SAVED":
+        return SavedDialog.model_validate_json(payload)
+    if kind in (None, "GROUP"):
+        return GroupDialog.model_validate_json(payload)
+    raise StorageUnavailableError("Unknown canonical dialog kind")
+
+
 class CassandraGroupCommands:
     def __init__(
         self,
@@ -115,7 +130,7 @@ class CassandraGroupCommands:
             _Head.model_validate(row, from_attributes=True) if row is not None else None
         )
 
-    async def _acceptance(
+    async def working_command(
         self, dialog_id: UUID, command_id: UUID
     ) -> _Acceptance | None:
         result = await self._session.execute(
@@ -134,7 +149,7 @@ class CassandraGroupCommands:
             else None
         )
 
-    async def _group_revision(self, dialog_id: UUID) -> _GroupRevision | None:
+    async def revision(self, dialog_id: UUID) -> _GroupRevision | None:
         page = await self._session.execute(
             _read(
                 "SELECT revision, pending_count, has_archived FROM canonical_rows WHERE dialog_id=%s AND row_key='state'",
@@ -169,19 +184,20 @@ class CassandraGroupCommands:
         page = await self._session.execute(
             _read(
                 "SELECT row_key, revision, command_kind, intent, result FROM canonical_rows "
-                "WHERE dialog_id=%s AND row_key >= 'command:' AND row_key < 'command;' LIMIT 1",
+                "WHERE dialog_id=%s AND row_key >= 'command:' AND row_key < 'command;' LIMIT %s",
                 partition=dialog_id,
             ),
-            (dialog_id,),
+            (dialog_id, self._max_working_commands),
             timeout=self._timeout,
         )
-        if (row := page.one()) is None:
-            return
-        record = _Acceptance.model_validate(row, from_attributes=True)
-        key = _RowKey.model_validate(row, from_attributes=True).row_key
-        await self._archive_record(dialog_id, head, key, record)
+        for row in page.current_rows:
+            record = _Acceptance.model_validate(row, from_attributes=True)
+            if record.command_kind in ("membership", "metadata", "ownership"):
+                key = _RowKey.model_validate(row, from_attributes=True).row_key
+                await self.archive_command(dialog_id, head, key, record)
+                return
 
-    async def _archive_record(
+    async def archive_command(
         self, dialog_id: UUID, head: _GroupRevision, key: str, record: _Acceptance
     ) -> bool:
         command_id = UUID(key.removeprefix("command:"))
@@ -227,7 +243,7 @@ class CassandraGroupCommands:
 
         return retired.was_applied
 
-    async def get_by_id(self, dialog_id: UUID) -> GroupSnapshot | None:
+    async def get_dialog_snapshot(self, dialog_id: UUID) -> DialogSnapshot | None:
         try:
             page = await self._session.execute(
                 _read(
@@ -238,16 +254,26 @@ class CassandraGroupCommands:
                 timeout=self._timeout,
             )
         except DRIVER_ERRORS as error:
-            raise StorageUnavailableError("Canonical group read unavailable") from error
+            raise StorageUnavailableError(
+                "Canonical dialog read unavailable"
+            ) from error
         if (row := page.one()) is None:
             return None
         head = _SnapshotRow.model_validate(row, from_attributes=True)
-        if head.command_kind not in (None, "GROUP"):
-            return None
-        return GroupSnapshot(
-            dialog=GroupDialog.model_validate_json(head.payload),
+        return DialogSnapshot(
+            dialog=dialog_from_state(head.command_kind, head.payload),
             revision=head.revision,
             last_position=head.last_position,
+        )
+
+    async def get_by_id(self, dialog_id: UUID) -> GroupSnapshot | None:
+        snapshot = await self.get_dialog_snapshot(dialog_id)
+        if snapshot is None or not isinstance(snapshot.dialog, GroupDialog):
+            return None
+        return GroupSnapshot(
+            dialog=snapshot.dialog,
+            revision=snapshot.revision,
+            last_position=snapshot.last_position,
         )
 
     async def get_creation_result(
@@ -306,7 +332,7 @@ class CassandraGroupCommands:
             raise StorageUnavailableError("Group creation was not confirmed")
         return accepted
 
-    async def _confirmed_result(
+    async def command_at_revision(
         self, dialog_id: UUID, command_id: UUID, at_revision: int
     ) -> _Acceptance | None:
         async def read_confirmed() -> _Acceptance | None:
@@ -330,7 +356,7 @@ class CassandraGroupCommands:
                 raise GroupReadConflictError("Group revision changed")
             if record is None and head.has_archived:
                 record = await self._archived(dialog_id, command_id)
-                current = await self._group_revision(dialog_id)
+                current = await self.revision(dialog_id)
                 if current is None or current.revision != at_revision:
                     raise GroupReadConflictError("Group revision changed")
             return record
@@ -343,7 +369,7 @@ class CassandraGroupCommands:
     async def get_membership_result(
         self, dialog_id: UUID, command_id: UUID, *, at_revision: int
     ) -> GroupMembershipAcceptance | None:
-        accepted = await self._confirmed_result(dialog_id, command_id, at_revision)
+        accepted = await self.command_at_revision(dialog_id, command_id, at_revision)
         if accepted is None:
             return None
         if accepted.command_kind != "membership":
@@ -372,7 +398,7 @@ class CassandraGroupCommands:
     async def get_metadata_result(
         self, dialog_id: UUID, command_id: UUID, *, at_revision: int
     ) -> GroupMetadataAcceptance | None:
-        accepted = await self._confirmed_result(dialog_id, command_id, at_revision)
+        accepted = await self.command_at_revision(dialog_id, command_id, at_revision)
         if accepted is None:
             return None
         if accepted.command_kind != "metadata":
@@ -401,7 +427,7 @@ class CassandraGroupCommands:
     async def get_ownership_result(
         self, dialog_id: UUID, command_id: UUID, *, at_revision: int
     ) -> GroupOwnershipAcceptance | None:
-        accepted = await self._confirmed_result(dialog_id, command_id, at_revision)
+        accepted = await self.command_at_revision(dialog_id, command_id, at_revision)
         if accepted is None:
             return None
         if accepted.command_kind != "ownership":
@@ -435,43 +461,64 @@ class CassandraGroupCommands:
         kind: str,
         intent_json: str,
     ) -> bool:
-        result_json = GroupDialogDTO.from_domain(candidate).model_dump_json()
+        return await self.commit_command(
+            expected.dialog.id,
+            expected.revision,
+            command_id,
+            kind,
+            intent_json,
+            GroupDialogDTO.from_domain(candidate).model_dump_json(),
+            dialog_payload=candidate.model_dump_json(),
+        )
 
+    async def commit_command(
+        self,
+        dialog_id: UUID,
+        revision: int,
+        command_id: UUID,
+        kind: str,
+        intent_json: str,
+        result_json: str,
+        *,
+        dialog_payload: str | None = None,
+    ) -> bool:
         async def commit() -> bool:
-            head = await self._group_revision(expected.dialog.id)
-            if head is None or head.revision != expected.revision:
+            head = await self.revision(dialog_id)
+            if head is None or head.revision != revision:
                 return False
             if head.pending_count >= self._max_working_commands:
-                if not self._archive_when_full:
+                if not self._archive_when_full or dialog_payload is None:
                     raise StorageUnavailableError("Canonical recovery backlog is full")
-                await self._archive_one(expected.dialog.id, head)
+                await self._archive_one(dialog_id, head)
                 return False
             if (
                 head.has_archived
-                and await self._archived(expected.dialog.id, command_id) is not None
+                and await self._archived(dialog_id, command_id) is not None
             ):
                 return False
+            payload_assignment = ", payload=%s" if dialog_payload is not None else ""
+            payload_args = (dialog_payload,) if dialog_payload is not None else ()
             result = await self._session.execute(
                 _write(
                     "BEGIN BATCH "
-                    "UPDATE canonical_rows SET revision=%s, payload=%s, pending_count=%s "
+                    f"UPDATE canonical_rows SET revision=%s{payload_assignment}, pending_count=%s "
                     "WHERE dialog_id=%s AND row_key='state' IF revision=%s; "
                     "INSERT INTO canonical_rows "
                     "(dialog_id, row_key, command_kind, revision, intent, result) "
                     "VALUES (%s, %s, %s, %s, %s, %s) IF NOT EXISTS; "
                     "APPLY BATCH",
-                    partition=expected.dialog.id,
+                    partition=dialog_id,
                 ),
                 (
-                    expected.revision + 1,
-                    candidate.model_dump_json(),
+                    revision + 1,
+                    *payload_args,
                     head.pending_count + 1,
-                    expected.dialog.id,
-                    expected.revision,
-                    expected.dialog.id,
+                    dialog_id,
+                    revision,
+                    dialog_id,
                     "command:" + str(command_id),
                     kind,
-                    expected.revision + 1,
+                    revision + 1,
                     intent_json,
                     result_json,
                 ),
@@ -483,16 +530,16 @@ class CassandraGroupCommands:
             return await commit()
         except DRIVER_ERRORS as error:
             try:
-                accepted = await self._acceptance(
-                    expected.dialog.id, command_id
-                ) or await self._archived(expected.dialog.id, command_id)
+                accepted = await self.working_command(
+                    dialog_id, command_id
+                ) or await self._archived(dialog_id, command_id)
             except DRIVER_ERRORS:
                 raise StorageUnavailableError(
-                    "Membership commit outcome is unknown"
+                    "Command commit outcome is unknown"
                 ) from error
             if accepted is None:
                 raise StorageUnavailableError(
-                    "Membership commit outcome is unknown"
+                    "Command commit outcome is unknown"
                 ) from error
             return (
                 accepted.command_kind == kind

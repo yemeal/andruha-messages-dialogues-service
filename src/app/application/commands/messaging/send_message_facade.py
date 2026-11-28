@@ -22,7 +22,7 @@ from app.application.commands.groups.send_message.handler import (
     SendGroupMessageHandler,
 )
 from app.application.dto.base import BaseDTO
-from app.application.dto.messages import MessageDTO
+from app.application.dto.messages import MessageSnapshotDTO
 from app.application.exceptions.dialogues import UnsupportedDialogKindError
 from app.application.exceptions.groups import DialogNotFoundError
 from app.application.ports.persistence.repositories.dialog_lookup import (
@@ -32,7 +32,7 @@ from app.application.ports.persistence.repositories.dialog_lookup import (
 
 
 class SendMessageFacadeResult(BaseDTO):
-    message: MessageDTO
+    message: MessageSnapshotDTO
     dialog_kind: DialogKind
 
 

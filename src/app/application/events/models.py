@@ -69,6 +69,15 @@ class MessageCreatedPayload(BaseEventModel):
     message: MessageSnapshotDTO
 
 
+class MessageChangePayload(BaseEventModel):
+    target_user_id: UUID
+    dialog_id: UUID
+    message_id: UUID
+    position: int = Field(ge=1)
+    version: int = Field(ge=2)
+    is_deleted: bool
+
+
 class ReceiptWatermarkAdvancedPayload(BaseEventModel):
     """Полезная нагрузка события receipt.watermark_advanced.v1."""
 

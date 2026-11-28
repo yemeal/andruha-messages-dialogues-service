@@ -4,10 +4,12 @@ from uuid import UUID, uuid7
 
 from pydantic import Field, model_validator
 
-from app.domain.base import VersionedMutableEntity
+from app.domain.base import DomainModel, VersionedMutableEntity
 from app.domain.clock import ensure_utc
 from app.domain.exceptions.messages import (
     InvalidMessageEditMetadataError,
+    MessageDeletedError,
+    MessageDeletionForbiddenError,
     NotMessageAuthorError,
     PositionDialogMismatchError,
 )
@@ -16,6 +18,13 @@ from app.domain.value_objects.message_content import MessageContent
 from app.domain.value_objects.message_position import MessagePosition
 from app.domain.value_objects.message_send_key import MessageSendKey
 from app.domain.value_objects.message_text import MessageText
+from app.domain.value_objects.object_id import ObjectId
+
+
+class MessageDeletion(DomainModel):
+    # Keep immutable send identity verifiable after clearing the content.
+    attachment_ids: tuple[ObjectId, ...]
+    edited_at: datetime | None
 
 
 class Message(VersionedMutableEntity):
@@ -29,7 +38,12 @@ class Message(VersionedMutableEntity):
         ClientMessageId,
         Field(description="Клиентский идентификатор логической отправки."),
     ]
-    content: Annotated[MessageContent, Field(description="Текст и ссылки на вложения.")]
+    content: Annotated[
+        MessageContent | None, Field(description="Текст и ссылки на вложения.")
+    ]
+    deletion: MessageDeletion | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     position: Annotated[
         MessagePosition, Field(description="Позиция в порядке истории диалога.")
     ]
@@ -42,9 +56,23 @@ class Message(VersionedMutableEntity):
 
     @model_validator(mode="after")
     def _validate_edit_metadata(self) -> Self:
+        if (self.content is None) != self.is_deleted:
+            raise InvalidMessageEditMetadataError()
         if self.version == 1 and self.updated_at is not None:
             raise InvalidMessageEditMetadataError()
         if self.version > 1 and self.updated_at is None:
+            raise InvalidMessageEditMetadataError()
+        if self.deletion is not None and (
+            self.updated_at is None
+            or (self.deletion.edited_at is None and self.version != 2)
+            or (
+                self.deletion.edited_at is not None
+                and (
+                    self.version < 3
+                    or not self.created_at <= self.deletion.edited_at <= self.updated_at
+                )
+            )
+        ):
             raise InvalidMessageEditMetadataError()
         return self
 
@@ -76,6 +104,10 @@ class Message(VersionedMutableEntity):
     def is_sent_by(self, user_id: UUID) -> bool:
         return self.sender_id == user_id
 
+    def require_author(self, actor_id: UUID) -> None:
+        if not self.is_sent_by(actor_id):
+            raise NotMessageAuthorError()
+
     def edit_text(
         self,
         *,
@@ -84,12 +116,37 @@ class Message(VersionedMutableEntity):
         now: datetime,
     ) -> bool:
         """Меняет только текст; совпадающий после нормализации текст — no-op."""
-        if not self.is_sent_by(actor_id):
-            raise NotMessageAuthorError()
+        self.require_author(actor_id)
+        if self.content is None:
+            raise MessageDeletedError()
         content = MessageContent.from_parts(
             text=text, attachments=self.content.attachments
         )
         return self._apply_changes(now=now, content=content)
+
+    def require_can_delete(self, actor_id: UUID, group_owner_id: UUID | None) -> None:
+        if actor_id != group_owner_id and not self.is_sent_by(actor_id):
+            raise MessageDeletionForbiddenError()
+
+    def delete(
+        self, *, actor_id: UUID, group_owner_id: UUID | None, now: datetime
+    ) -> bool:
+        self.require_can_delete(actor_id, group_owner_id)
+        if self.content is None:
+            return False
+        candidate = self.model_copy()
+        candidate._mark_updated(now)
+        deleted = self.__class__.model_validate(
+            {
+                **candidate.model_dump(),
+                "content": None,
+                "deletion": MessageDeletion(
+                    attachment_ids=self.content.attachments, edited_at=self.edited_at
+                ),
+            }
+        )
+        self._replace_state(deleted)
+        return True
 
     @property
     def send_key(self) -> MessageSendKey:
@@ -99,14 +156,35 @@ class Message(VersionedMutableEntity):
 
     @property
     def text_value(self) -> str | None:
-        return self.content.text_value
+        return self.content.text_value if self.content else None
+
+    @property
+    def attachments(self) -> tuple[ObjectId, ...]:
+        return self.content.attachments if self.content else ()
+
+    @property
+    def is_deleted(self) -> bool:
+        return self.deletion is not None
+
+    def matches_send(
+        self, dialog_id: UUID, key: MessageSendKey, content: MessageContent
+    ) -> bool:
+        attachments = (
+            self.deletion.attachment_ids if self.deletion else self.attachments
+        )
+        return (
+            self.dialog_id == dialog_id
+            and self.send_key == key
+            and attachments == content.attachments
+            and (self.is_deleted or self.is_edited or self.content == content)
+        )
 
     @property
     def is_edited(self) -> bool:
         """Текст менялся хотя бы один раз; повтор того же текста не считается."""
-        return self.updated_at is not None
+        return self.edited_at is not None
 
     @property
     def edited_at(self) -> datetime | None:
         """Время последнего реального редактирования текста."""
-        return self.updated_at
+        return self.deletion.edited_at if self.deletion else self.updated_at

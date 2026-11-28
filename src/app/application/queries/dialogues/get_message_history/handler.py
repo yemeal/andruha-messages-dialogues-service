@@ -1,4 +1,5 @@
-from app.application.dto.messages import MessageDTO
+from app.application.dto.messages import message_snapshot
+from app.application.ports.persistence.repositories.dialog_lookup import DialogKind
 from app.application.ports.reading import MessageReadsProtocol
 from app.application.queries.dialogues.get_dialog_kind.handler import (
     GetDialogKindHandler,
@@ -20,12 +21,13 @@ class GetMessageHistoryHandler:
         self._messages = messages
 
     async def __call__(self, query: GetMessageHistoryQuery) -> GetMessageHistoryResult:
-        await self._get_dialog_kind(
-            GetDialogKindQuery(actor_id=query.actor_id, dialog_id=query.dialog_id)
-        )
+        access = GetDialogKindQuery(actor_id=query.actor_id, dialog_id=query.dialog_id)
+        kind = await self._get_dialog_kind(access)
         items, upper = await self._messages.history(
             query.dialog_id, after=query.after, through=query.through, limit=query.limit
         )
+        if kind is DialogKind.GROUP:
+            await self._get_dialog_kind(access)
         return GetMessageHistoryResult(
-            items=tuple(MessageDTO.from_domain(item) for item in items), through=upper
+            items=tuple(message_snapshot(item) for item in items), through=upper
         )

@@ -28,6 +28,7 @@ from app.application.commands.groups.add_member.handler import AddGroupMemberHan
 from app.application.commands.groups.create_group.handler import (
     CreateGroupDialogHandler,
 )
+from app.application.commands.groups.edit_message.handler import EditMessageTextHandler
 from app.application.commands.groups.leave_group.handler import LeaveGroupHandler
 from app.application.commands.groups.remove_member.handler import (
     RemoveGroupMemberHandler,
@@ -36,6 +37,9 @@ from app.application.commands.groups.rename import RenameGroupDialogHandler
 from app.application.commands.groups.send_message.handler import SendGroupMessageHandler
 from app.application.commands.groups.transfer_ownership import (
     TransferGroupOwnershipHandler,
+)
+from app.application.commands.messaging.delete_message.handler import (
+    DeleteMessageHandler,
 )
 from app.application.exceptions.dependencies import StorageUnavailableError
 from app.application.ports.identity.registered_users import RegisteredUsersProtocol
@@ -146,6 +150,8 @@ class MessagingRuntime:
         )
         attachments = TextOnlyAttachments()
         self.groups = self.views.groups
+        self.edit_message = EditMessageTextHandler(self.messages.changes, utc_now)
+        self.delete_message = DeleteMessageHandler(self.messages.changes, utc_now)
         self.rename_group = RenameGroupDialogHandler(self.groups, utc_now)
         self.transfer_ownership = TransferGroupOwnershipHandler(self.groups, utc_now)
         self.leave_group = LeaveGroupHandler(
