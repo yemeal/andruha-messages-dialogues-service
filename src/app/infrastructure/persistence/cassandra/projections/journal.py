@@ -5,7 +5,7 @@ from uuid import UUID, uuid5
 
 from pydantic import BaseModel, Field
 
-from app.application.dto.messages import MessageDTO
+from app.application.dto.messages import MessageTombstoneDTO, message_snapshot
 from app.application.dto.reading import DialogSummary, SyncEntry
 from app.application.exceptions.dependencies import StorageUnavailableError
 from app.application.ports.projections.dialogues import GroupDepartureEvent
@@ -16,6 +16,7 @@ from app.infrastructure.persistence.cassandra.driver.async_session import (
     AsyncCassandraSession,
 )
 from app.infrastructure.persistence.cassandra.driver.records import (
+    PayloadRow,
     SequenceRow,
     VersionedRow,
 )
@@ -122,7 +123,7 @@ def _summary(dialog: Dialog, message: Message | None = None) -> DialogSummary:
         else (dialog.user_id,),
         created_at=dialog.created_at,
         last_position=message.position.value if message else 0,
-        last_message=MessageDTO.from_domain(message) if message else None,
+        last_message=message_snapshot(message) if message else None,
     )
 
 
@@ -294,7 +295,7 @@ class UserProjectionJournal:
                 change.dialog.model_copy(
                     update={
                         "last_position": change.message.position.value,
-                        "last_message": MessageDTO.from_domain(change.message),
+                        "last_message": message_snapshot(change.message),
                     }
                 )
                 if isinstance(change.dialog, DialogSummary)
@@ -305,24 +306,7 @@ class UserProjectionJournal:
             )
             if ordinal is None:
                 raise StorageUnavailableError("Dialog projection is incomplete")
-            updated = await self.session.execute(
-                conditional_write(
-                    "UPDATE user_dialogs SET last_position=%s, payload=%s WHERE user_id=%s AND bucket=%s AND ordinal=%s IF last_position < %s"
-                ),
-                (
-                    change.message.position.value,
-                    card.model_dump_json(),
-                    user_id,
-                    (ordinal - 1) // BUCKET_SIZE,
-                    ordinal,
-                    change.message.position.value,
-                ),
-            )
-            if not updated.was_applied:
-                # A rejected IF returns the compared column at the Paxos decision.
-                card = _Card.model_validate(updated.one(), from_attributes=True)
-                if card.last_position < change.message.position.value:
-                    raise StorageUnavailableError("Activity projection is incomplete")
+            await self._advance_preview(user_id, ordinal, card)
         entry = SyncEntry(
             group_scoped=isinstance(change.dialog, DialogSummary)
             and change.dialog.kind == "GROUP",
@@ -330,9 +314,58 @@ class UserProjectionJournal:
             event_id=change.event_id,
             type=change.event_type,
             dialog_id=change.dialog.id,
-            message=MessageDTO.from_domain(change.message) if change.message else None,
+            message=message_snapshot(change.message) if change.message else None,
         )
         await self._publish_entry(user_id, change.key, entry)
+
+    async def _advance_preview(
+        self, user_id: UUID, ordinal: int, card: DialogSummary
+    ) -> None:
+        payload = card.model_dump_json()
+        key = (user_id, (ordinal - 1) // BUCKET_SIZE, ordinal)
+        position = card.last_position
+        updated = await self.session.execute(
+            conditional_write(
+                "UPDATE user_dialogs SET last_position=%s, payload=%s WHERE user_id=%s AND bucket=%s AND ordinal=%s IF last_position < %s"
+            ),
+            (position, payload, *key, position),
+        )
+        if updated.was_applied:
+            return
+        stored = _Card.model_validate(updated.one(), from_attributes=True)
+        if stored.last_position < position:
+            raise StorageUnavailableError("Activity projection is incomplete")
+        if stored.last_position > position or card.last_message is None:
+            return
+        for _ in range(MAX_ATTEMPTS):
+            page = await self.session.execute(
+                serial_read(
+                    "SELECT payload FROM user_dialogs WHERE user_id=%s AND bucket=%s AND ordinal=%s"
+                ),
+                key,
+            )
+            row = page.one()
+            if row is None:
+                raise StorageUnavailableError("Activity projection is incomplete")
+            previous = PayloadRow.model_validate(row, from_attributes=True).payload
+            current = DialogSummary.model_validate_json(previous)
+            if current.last_position > position:
+                return
+            if isinstance(current.last_message, MessageTombstoneDTO) or (
+                current.last_message
+                and current.last_message.version >= card.last_message.version
+            ):
+                return
+            changed = await self.session.execute(
+                conditional_write(
+                    "UPDATE user_dialogs SET payload=%s WHERE user_id=%s AND bucket=%s AND ordinal=%s "
+                    "IF last_position=%s AND payload=%s"
+                ),
+                (payload, *key, position, previous),
+            )
+            if changed.was_applied:
+                return
+        raise StorageUnavailableError("Activity projection is busy")
 
     async def _publish_entry(self, user_id: UUID, key: str, entry: SyncEntry) -> None:
         await self.session.execute(

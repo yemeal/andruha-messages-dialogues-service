@@ -51,6 +51,10 @@ class MessageEditConflictError(ApplicationError):
     """Edit command ID was already accepted with another intent."""
 
 
+class MessageVersionConflictError(ApplicationError):
+    """The message no longer has the version required by the edit."""
+
+
 class InvalidGroupCasRetryAttemptsError(ApplicationError):
     """Предел CAS-попыток повтора групповой команды должен быть >= 1."""
 

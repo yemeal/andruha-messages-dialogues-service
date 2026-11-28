@@ -1,7 +1,7 @@
 from app.application.dto.base import BaseDTO
-from app.application.dto.messages import MessageDTO
+from app.application.dto.messages import MessageSnapshotDTO
 
 
 class SendGroupMessageResult(BaseDTO):
-    message: MessageDTO
+    message: MessageSnapshotDTO
     group_version: int

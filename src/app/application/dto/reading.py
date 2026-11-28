@@ -6,7 +6,7 @@ from pydantic import Field
 
 from app.application.dto.base import BaseDTO
 from app.application.dto.groups import GroupDialogDTO
-from app.application.dto.messages import MessageDTO
+from app.application.dto.messages import MessageSnapshotDTO
 
 
 class DialogSummary(BaseDTO):
@@ -15,7 +15,7 @@ class DialogSummary(BaseDTO):
     participant_ids: tuple[UUID, ...]
     created_at: datetime
     last_position: int = Field(default=0)
-    last_message: MessageDTO | None = Field(default=None)
+    last_message: MessageSnapshotDTO | None = Field(default=None)
     group: GroupDialogDTO | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -27,7 +27,7 @@ class SyncEntry(BaseDTO):
     event_id: UUID
     type: str
     dialog_id: UUID
-    message: MessageDTO | None = Field(default=None)
+    message: MessageSnapshotDTO | None = Field(default=None)
 
 
 class SyncBatch(BaseDTO):

@@ -8,7 +8,7 @@ from app.application.commands.dialogues.send_saved_message.command import (
 from app.application.commands.dialogues.send_saved_message.result import (
     SendSavedMessageResult,
 )
-from app.application.dto.messages import MessageDTO
+from app.application.dto.messages import message_snapshot
 from app.application.exceptions.groups import (
     DialogNotFoundError,
     MessageSendConflictError,
@@ -60,14 +60,9 @@ class SendSavedMessageHandler:
 
         existing = await self._messages.get_by_send_key(send_key)
         if existing is not None:
-            if (
-                existing.dialog_id != command.dialog_id
-                or existing.send_key != send_key
-                or existing.content.attachments != content.attachments
-                or (not existing.is_edited and existing.content != content)
-            ):
+            if not existing.matches_send(command.dialog_id, send_key, content):
                 raise MessageSendConflictError()
-            return SendSavedMessageResult(message=MessageDTO.from_domain(existing))
+            return SendSavedMessageResult(message=message_snapshot(existing))
 
         if content.attachments:
             await self._attachments.require_ready(command.actor_id, content.attachments)
@@ -83,4 +78,4 @@ class SendSavedMessageHandler:
             now=self._clock(),
         )
         saved = await self._messages.save_message(message, idempotency_key=send_key)
-        return SendSavedMessageResult(message=MessageDTO.from_domain(saved))
+        return SendSavedMessageResult(message=message_snapshot(saved))

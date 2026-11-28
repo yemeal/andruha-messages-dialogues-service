@@ -3,7 +3,7 @@ from enum import StrEnum
 from uuid import UUID
 
 from app.application.dto.groups import GroupDialogDTO
-from app.application.dto.messages import EditGroupMessageTextResult
+from app.application.dto.messages import EditGroupMessageTextResult, MessageTombstoneDTO
 from app.domain.aggregates.direct_dialog import DirectDialog
 from app.domain.aggregates.group_dialog import GroupDialog
 from app.domain.aggregates.message import Message
@@ -20,12 +20,16 @@ class CanonicalDialog[T: DirectDialog | SavedDialog]:
 
 
 @dataclass(frozen=True)
-class GroupSnapshot:
+class DialogSnapshot[DialogT: DirectDialog | SavedDialog | GroupDialog]:
     """Изолированный снимок агрегата и ревизии атомарного принятия команд."""
 
-    dialog: GroupDialog
+    dialog: DialogT
     revision: int
     last_position: int
+
+
+class GroupSnapshot(DialogSnapshot[GroupDialog]):
+    """Снимок группового диалога."""
 
 
 @dataclass(frozen=True)
@@ -43,17 +47,35 @@ class GroupCreationAcceptance:
 
 
 @dataclass(frozen=True)
-class GroupEditIntent:
+class MessageEditIntent:
     dialog_id: UUID
     actor_id: UUID
     message_id: UUID
     new_text: str | None
+    expected_version: int | None = None
 
 
 @dataclass(frozen=True)
-class GroupEditAcceptance:
-    intent: GroupEditIntent
+class MessageEditAcceptance:
+    intent: MessageEditIntent
     result: EditGroupMessageTextResult
+
+
+GroupEditIntent = MessageEditIntent
+GroupEditAcceptance = MessageEditAcceptance
+
+
+@dataclass(frozen=True)
+class DeleteMessageIntent:
+    dialog_id: UUID
+    actor_id: UUID
+    message_id: UUID
+
+
+@dataclass(frozen=True)
+class DeleteMessageAcceptance:
+    intent: DeleteMessageIntent
+    result: MessageTombstoneDTO
 
 
 type GroupMutation = GroupDialog | Message | ReceiptWatermark | None

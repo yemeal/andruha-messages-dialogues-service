@@ -7,8 +7,14 @@ from uuid import UUID
 from cassandra.cluster import Session
 
 from app.application.dto.groups import GroupDialogDTO
-from app.application.dto.messages import MessageDTO
+from app.application.dto.messages import (
+    MessageDTO,
+    MessageSnapshotDTO,
+    message_snapshot,
+)
 from app.application.dto.reading import DialogBatch, DialogSummary, SyncBatch, SyncEntry
+from app.application.exceptions.dependencies import StorageUnavailableError
+from app.application.exceptions.groups import GroupReadConflictError
 from app.application.ports.persistence.models import GroupSnapshot
 from app.application.ports.projections.dialogues import GroupDepartureEvent
 from app.domain.aggregates.direct_dialog import DirectDialog
@@ -30,6 +36,7 @@ from app.infrastructure.persistence.cassandra.driver.statements import (
 from app.infrastructure.persistence.cassandra.limits import (
     BUCKET_SIZE,
     GROUP_READ_CONCURRENCY,
+    MAX_ATTEMPTS,
     MAX_PAGE_SIZE,
 )
 from app.infrastructure.persistence.cassandra.projections.journal import (
@@ -40,6 +47,9 @@ from app.infrastructure.persistence.cassandra.projections.journal import (
 )
 from app.infrastructure.persistence.cassandra.recovery.groups import (
     RecoverableGroupCommands,
+)
+from app.infrastructure.persistence.cassandra.repositories.message_changes import (
+    pending_message_changes,
 )
 
 
@@ -153,7 +163,61 @@ class CassandraMessageViews:
         )
 
     @storage_boundary
-    async def get_message(self, dialog_id: UUID, message_id: UUID) -> Message | None:
+    async def store_message_update(self, message: Message) -> None:
+        position = message.position.value
+        await self._store_current(
+            message,
+            "message_history",
+            ("dialog_id", "bucket", "position"),
+            (message.dialog_id, (position - 1) // BUCKET_SIZE, position),
+        )
+        await self._store_current(
+            message,
+            "message_lookup",
+            ("dialog_id", "message_id"),
+            (message.dialog_id, message.id),
+        )
+
+    async def _store_current(
+        self,
+        message: Message,
+        table: str,
+        columns: tuple[str, ...],
+        key: tuple[UUID | int, ...],
+    ) -> None:
+        where = " AND ".join(f"{column}=%s" for column in columns)
+        placeholders = ", ".join(["%s"] * (len(columns) + 1))
+        payload = message.model_dump_json()
+        for _ in range(MAX_ATTEMPTS):
+            current = await self.session.execute(
+                serial_read(f"SELECT payload FROM {table} WHERE {where}"), key
+            )
+            if (row := current.one()) is None:
+                saved = await self.session.execute(
+                    conditional_write(
+                        f"INSERT INTO {table} ({', '.join(columns)}, payload) "
+                        f"VALUES ({placeholders}) IF NOT EXISTS"
+                    ),
+                    (*key, payload),
+                )
+            else:
+                previous = PayloadRow.model_validate(row, from_attributes=True).payload
+                stored = Message.model_validate_json(previous)
+                if stored.id != message.id:
+                    raise StorageUnavailableError("Message projection identity changed")
+                if stored.is_deleted or stored.version >= message.version:
+                    return
+                saved = await self.session.execute(
+                    conditional_write(
+                        f"UPDATE {table} SET payload=%s WHERE {where} IF payload=%s"
+                    ),
+                    (payload, *key, previous),
+                )
+            if saved.was_applied:
+                return
+        raise StorageUnavailableError("Message projection is busy")
+
+    async def _lookup(self, dialog_id: UUID, message_id: UUID) -> Message | None:
         page = await self.session.execute(
             serial_read(
                 "SELECT payload FROM message_lookup WHERE dialog_id=%s AND message_id=%s"
@@ -168,6 +232,43 @@ class CassandraMessageViews:
             if row
             else None
         )
+
+    @storage_boundary
+    async def get_message(
+        self, dialog_id: UUID, message_id: UUID, *, at_revision: int | None = None
+    ) -> Message | None:
+        message, _ = await self._read_current_message(
+            dialog_id, message_id, at_revision=at_revision
+        )
+        return message
+
+    async def _read_current_message(
+        self, dialog_id: UUID, message_id: UUID, *, at_revision: int | None = None
+    ) -> tuple[Message | None, bool]:
+        for _ in range(MAX_ATTEMPTS):
+            head = await self.groups.revision(dialog_id)
+            if at_revision is not None and (
+                head is None or head.revision != at_revision
+            ):
+                raise GroupReadConflictError("Dialog revision changed")
+            if head is None:
+                return None, False
+            projected = await self._lookup(dialog_id, message_id)
+            pending = (
+                (await pending_message_changes(self.session, dialog_id)).get(message_id)
+                if head.pending_count
+                else None
+            )
+            current = await self.groups.revision(dialog_id)
+            if current is not None and current.revision == head.revision:
+                if pending and (
+                    projected is None or pending.version >= projected.version
+                ):
+                    return pending, True
+                return projected, False
+            if at_revision is not None:
+                raise GroupReadConflictError("Dialog revision changed")
+        raise StorageUnavailableError("Message snapshot is busy")
 
     @storage_boundary
     async def get_dialog(self, user_id: UUID, dialog_id: UUID) -> DialogSummary | None:
@@ -206,7 +307,7 @@ class CassandraMessageViews:
         self, user_id: UUID, card: DialogSummary, snapshot: GroupSnapshot | None
     ) -> DialogSummary | None:
         if card.kind != "GROUP":
-            return card
+            return await self._current_preview(card)
         if snapshot and user_id in snapshot.dialog:
             last_message = card.last_message
             if snapshot.last_position > card.last_position:
@@ -217,20 +318,38 @@ class CassandraMessageViews:
                     limit=1,
                 )
                 if latest:
-                    last_message = MessageDTO.from_domain(latest[0])
+                    last_message = message_snapshot(latest[0])
             group = GroupDialogDTO.from_domain(snapshot.dialog)
-            return DialogSummary(
-                id=card.id,
-                kind="GROUP",
-                participant_ids=group.members,
-                group=group,
-                created_at=card.created_at,
-                last_position=last_message.position
-                if last_message
-                else card.last_position,
-                last_message=last_message,
+            refreshed = await self._current_preview(
+                DialogSummary(
+                    id=card.id,
+                    kind="GROUP",
+                    participant_ids=group.members,
+                    group=group,
+                    created_at=card.created_at,
+                    last_position=last_message.position
+                    if last_message
+                    else card.last_position,
+                    last_message=last_message,
+                )
             )
+            current = await self.groups.get_by_id(card.id)
+            if current is not None and user_id in current.dialog:
+                group = GroupDialogDTO.from_domain(current.dialog)
+                return refreshed.model_copy(
+                    update={"group": group, "participant_ids": group.members}
+                )
         return None
+
+    async def _current_preview(self, card: DialogSummary) -> DialogSummary:
+        if card.last_message is None:
+            return card
+        current = await self.get_message(card.id, card.last_message.id)
+        if current is None:
+            raise StorageUnavailableError("Dialog preview is missing")
+        if current.version <= card.last_message.version:
+            return card
+        return card.model_copy(update={"last_message": message_snapshot(current)})
 
     @storage_boundary
     async def history(
@@ -314,7 +433,51 @@ class CassandraMessageViews:
                 if item.type not in GroupDepartureEvent and not is_member:
                     continue
             visible.append(item)
-        return SyncBatch(items=tuple(visible), through=ceiling, scanned_through=scanned)
+        return SyncBatch(
+            items=await self._refresh_sync_messages(user_id, visible),
+            through=ceiling,
+            scanned_through=scanned,
+        )
+
+    async def _refresh_sync_messages(
+        self, user_id: UUID, items: list[SyncEntry]
+    ) -> tuple[SyncEntry, ...]:
+        keys = dict.fromkeys(
+            (item.dialog_id, item.message.id)
+            for item in items
+            if isinstance(item.message, MessageDTO)
+        )
+        replacements: dict[tuple[UUID, UUID], MessageSnapshotDTO] = {}
+        for batch in batched(keys, GROUP_READ_CONCURRENCY, strict=False):
+            current = await asyncio.gather(
+                *(
+                    self._read_current_message(dialog_id, message_id)
+                    for dialog_id, message_id in batch
+                )
+            )
+            for key, (message, pending) in zip(batch, current, strict=True):
+                if message is None:
+                    raise StorageUnavailableError("Sync message is missing")
+                if pending or message.is_deleted:
+                    replacements[key] = message_snapshot(message)
+        groups = await self._group_snapshots(
+            [item.dialog_id for item in items if item.group_scoped and item.message]
+        )
+        visible = []
+        for item in items:
+            if item.group_scoped and item.message:
+                snapshot = groups[item.dialog_id]
+                if snapshot is None or user_id not in snapshot.dialog:
+                    continue
+            if item.message:
+                replacement = replacements.get((item.dialog_id, item.message.id))
+                if (
+                    replacement is not None
+                    and replacement.version >= item.message.version
+                ):
+                    item = item.model_copy(update={"message": replacement})
+            visible.append(item)
+        return tuple(visible)
 
     @storage_boundary
     async def dialogs(

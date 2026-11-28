@@ -33,6 +33,7 @@ from app.application.commands.groups.add_member.command import AddGroupMemberCom
 from app.application.commands.groups.create_group.command import (
     CreateGroupDialogCommand,
 )
+from app.application.commands.groups.edit_message.command import EditMessageTextCommand
 from app.application.commands.groups.leave_group.command import LeaveGroupCommand
 from app.application.commands.groups.remove_member.command import (
     RemoveGroupMemberCommand,
@@ -42,8 +43,15 @@ from app.application.commands.groups.send_message.command import SendGroupMessag
 from app.application.commands.groups.transfer_ownership import (
     TransferGroupOwnershipCommand,
 )
+from app.application.commands.messaging.delete_message.command import (
+    DeleteMessageCommand,
+)
 from app.application.dto.groups import GroupDialogDTO
-from app.application.dto.messages import MessageDTO
+from app.application.dto.messages import (
+    MessageDTO,
+    MessageSnapshotDTO,
+    MessageTombstoneDTO,
+)
 from app.application.dto.reading import DialogSummary
 from app.application.ports.persistence.repositories.dialog_lookup import DialogKind
 from app.application.queries.dialogues.get_dialog_by_id.query import GetDialogByIdQuery
@@ -127,6 +135,10 @@ class SendTextRequest(HTTPModel):
     text: str = Field(min_length=1, max_length=MAX_MESSAGE_TEXT_LENGTH)
 
 
+class EditTextRequest(HTTPModel):
+    text: str | None = Field(max_length=MAX_MESSAGE_TEXT_LENGTH)
+
+
 class MessageResponse(HTTPModel):
     message_id: UUID
     dialog_id: UUID
@@ -157,13 +169,39 @@ class MessageResponse(HTTPModel):
         )
 
 
+class TombstoneResponse(HTTPModel):
+    message_id: UUID
+    dialog_id: UUID
+    position: int
+    version: int
+    is_deleted: Literal[True] = True
+
+    @classmethod
+    def from_dto(cls, message: MessageTombstoneDTO) -> Self:
+        return cls(
+            message_id=message.id,
+            dialog_id=message.dialog_id,
+            position=message.position,
+            version=message.version,
+        )
+
+
+type MessageSnapshotResponse = MessageResponse | TombstoneResponse
+
+
+def message_response(message: MessageSnapshotDTO) -> MessageSnapshotResponse:
+    if isinstance(message, MessageTombstoneDTO):
+        return TombstoneResponse.from_dto(message)
+    return MessageResponse.from_dto(message)
+
+
 class DialogResponse(HTTPModel):
     dialog_id: UUID
     kind: str
     participant_ids: tuple[UUID, ...]
     created_at: datetime
     last_position: int
-    last_message: MessageResponse | None = Field(default=None)
+    last_message: MessageSnapshotResponse | None = Field(default=None)
 
     @classmethod
     def from_dto(cls, dialog: DialogSummary) -> Self:
@@ -173,7 +211,7 @@ class DialogResponse(HTTPModel):
             participant_ids=dialog.participant_ids,
             created_at=dialog.created_at,
             last_position=dialog.last_position,
-            last_message=MessageResponse.from_dto(dialog.last_message)
+            last_message=message_response(dialog.last_message)
             if dialog.last_message
             else None,
         )
@@ -199,11 +237,11 @@ class CreatedResponse(HTTPModel):
 
 
 class SentResponse(HTTPModel):
-    message: MessageResponse
+    message: MessageSnapshotResponse
 
 
 class HistoryResponse(HTTPModel):
-    items: tuple[MessageResponse, ...]
+    items: tuple[MessageSnapshotResponse, ...]
     next_cursor: str | None
 
 
@@ -217,7 +255,7 @@ class SyncResponseEntry(HTTPModel):
     event_id: UUID
     type: str
     dialog_id: UUID
-    message: MessageResponse | None
+    message: MessageSnapshotResponse | None
 
 
 class SyncResponse(HTTPModel):
@@ -438,9 +476,7 @@ async def sync(
                 event_id=item.event_id,
                 type=item.type,
                 dialog_id=item.dialog_id,
-                message=MessageResponse.from_dto(item.message)
-                if item.message
-                else None,
+                message=message_response(item.message) if item.message else None,
             )
             for item in batch.items
         ),
@@ -458,10 +494,12 @@ async def sync(
 async def dialogs(
     actor: Actor,
     runtime: Runtime,
+    response: Response,
     cursor: Cursor = None,
     limit: Limit = 50,
     view: View = "v1",
 ) -> DialogsResponse:
+    response.headers["Cache-Control"] = "private, no-store"
     scope = "dialogs:created:asc" if view == "v1" else "dialogs:created:asc:groups-v1"
     decoded = runtime.cursors.decode(cursor, actor, scope) if cursor else None
     batch = await runtime.get_dialog_list(
@@ -504,12 +542,12 @@ async def dialog(
     authorization: Annotated[str | None, Header()] = None,
     view: View = "v1",
 ) -> DialogResponse:
+    response.headers["Cache-Control"] = "private, no-store"
     value = await runtime.get_dialog_by_id(
         GetDialogByIdQuery(actor_id=actor, dialog_id=dialog_id)
     )
     card = DialogResponse.from_dto(value)
     if view == "groups-v1" and value.group is not None:
-        response.headers["Cache-Control"] = "private, no-store"
         group = GroupResponse.from_dto(value.group)
         profiles = (
             await runtime.profiles.read(group.participant_ids, authorization)
@@ -533,8 +571,13 @@ async def dialog(
 
 @router.post("/{dialog_id}/messages", response_model=SentResponse)
 async def send(
-    dialog_id: UUID, body: SendTextRequest, actor: Actor, runtime: Runtime
+    dialog_id: UUID,
+    body: SendTextRequest,
+    actor: Actor,
+    runtime: Runtime,
+    response: Response,
 ) -> SentResponse:
+    response.headers["Cache-Control"] = "private, no-store"
     kind = await runtime.get_dialog_kind(
         GetDialogKindQuery(actor_id=actor, dialog_id=dialog_id)
     )
@@ -565,7 +608,7 @@ async def send(
                 text=body.text,
             )
         )
-    return SentResponse(message=MessageResponse.from_dto(result.message))
+    return SentResponse(message=message_response(result.message))
 
 
 @router.get("/{dialog_id}/messages", response_model=HistoryResponse)
@@ -573,9 +616,11 @@ async def history(
     dialog_id: UUID,
     actor: Actor,
     runtime: Runtime,
+    response: Response,
     cursor: Cursor = None,
     limit: Limit = 50,
 ) -> HistoryResponse:
+    response.headers["Cache-Control"] = "private, no-store"
     scope = f"history:{dialog_id}:position:asc"
     decoded = runtime.cursors.decode(cursor, actor, scope) if cursor else None
     page = await runtime.get_message_history(
@@ -589,7 +634,7 @@ async def history(
     )
     after = page.items[-1].position if page.items else (decoded.after if decoded else 0)
     return HistoryResponse(
-        items=tuple(MessageResponse.from_dto(item) for item in page.items),
+        items=tuple(message_response(item) for item in page.items),
         next_cursor=runtime.cursors.encode(
             actor, scope, after=after, through=page.through
         )
@@ -598,11 +643,66 @@ async def history(
     )
 
 
-@router.get("/{dialog_id}/messages/{message_id}", response_model=MessageResponse)
+@router.patch(
+    "/{dialog_id}/messages/{message_id}", response_model=MessageSnapshotResponse
+)
+async def edit_message(
+    dialog_id: UUID,
+    message_id: UUID,
+    body: EditTextRequest,
+    actor: Actor,
+    runtime: Runtime,
+    response: Response,
+    idempotency_key: Annotated[UUID7, Header()],
+    if_match: Annotated[str, Header(pattern=r'^"[1-9][0-9]{0,18}"$')],
+) -> MessageSnapshotResponse:
+    response.headers["Cache-Control"] = "private, no-store"
+    edited = await runtime.edit_message(
+        EditMessageTextCommand(
+            dialog_id=dialog_id,
+            actor_id=actor,
+            message_id=message_id,
+            new_text=body.text,
+            command_id=idempotency_key,
+            expected_version=int(if_match[1:-1]),
+        )
+    )
+    return message_response(edited.message)
+
+
+@router.delete("/{dialog_id}/messages/{message_id}", response_model=TombstoneResponse)
+async def delete_message(
+    dialog_id: UUID,
+    message_id: UUID,
+    actor: Actor,
+    runtime: Runtime,
+    response: Response,
+    idempotency_key: Annotated[UUID7, Header()],
+) -> TombstoneResponse:
+    response.headers["Cache-Control"] = "private, no-store"
+    deleted = await runtime.delete_message(
+        DeleteMessageCommand(
+            dialog_id=dialog_id,
+            message_id=message_id,
+            actor_id=actor,
+            command_id=idempotency_key,
+        )
+    )
+    return TombstoneResponse.from_dto(deleted)
+
+
+@router.get(
+    "/{dialog_id}/messages/{message_id}", response_model=MessageSnapshotResponse
+)
 async def message(
-    dialog_id: UUID, message_id: UUID, actor: Actor, runtime: Runtime
-) -> MessageResponse:
-    return MessageResponse.from_dto(
+    dialog_id: UUID,
+    message_id: UUID,
+    actor: Actor,
+    runtime: Runtime,
+    response: Response,
+) -> MessageSnapshotResponse:
+    response.headers["Cache-Control"] = "private, no-store"
+    return message_response(
         await runtime.get_message_by_id(
             GetMessageByIdQuery(
                 actor_id=actor, dialog_id=dialog_id, message_id=message_id

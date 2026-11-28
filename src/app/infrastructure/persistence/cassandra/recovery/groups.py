@@ -112,10 +112,10 @@ class RecoverableGroupCommands(CassandraGroupCommands):
     async def _finish(self, task: PreparedChange, work_key: str) -> None:
         dialog_id = task.candidate.id
         for _ in range(MAX_ATTEMPTS):
-            head = await self._group_revision(dialog_id)
+            head = await self.revision(dialog_id)
             if head is None:
                 raise StorageUnavailableError("Accepted group missing")
-            record = await self._acceptance(dialog_id, task.command_id)
+            record = await self.working_command(dialog_id, task.command_id)
             working = record is not None
             if record is None:
                 record = await self._archived(dialog_id, task.command_id)
@@ -129,7 +129,7 @@ class RecoverableGroupCommands(CassandraGroupCommands):
                 await self._project_change(task, result, current.dialog)
                 if not working:
                     break
-                if await self._archive_record(
+                if await self.archive_command(
                     dialog_id, head, "command:" + str(task.command_id), record
                 ):
                     break

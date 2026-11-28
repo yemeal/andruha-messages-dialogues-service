@@ -18,12 +18,19 @@ from app.application.exceptions.groups import (
     GroupMembershipConflictError,
     GroupMetadataConflictError,
     GroupOwnershipConflictError,
+    MessageEditConflictError,
     MessageNotFoundError,
     MessageSendConflictError,
+    MessageVersionConflictError,
 )
 from app.domain.exceptions.base import DomainError
 from app.domain.exceptions.dialogues import NotDialogParticipantError
 from app.domain.exceptions.groups import CannotRemoveOwnerError
+from app.domain.exceptions.messages import (
+    MessageDeletedError,
+    MessageDeletionForbiddenError,
+    NotMessageAuthorError,
+)
 from app.infrastructure.bootstrap.messaging import AttachmentsUnavailableError
 from app.infrastructure.security.cursors import ExpiredCursorError, InvalidCursorError
 
@@ -79,6 +86,32 @@ def install_errors(app: FastAPI) -> None:
             )
         elif isinstance(error, MessageSendConflictError):
             code, detail, status = "send_conflict", "send identity already used", 409
+        elif isinstance(error, MessageEditConflictError):
+            code, detail, status = (
+                "message_command_conflict",
+                "command key already used",
+                409,
+            )
+        elif isinstance(error, MessageVersionConflictError):
+            code, detail, status = (
+                "message_version_conflict",
+                "message version changed",
+                412,
+            )
+        elif isinstance(error, NotMessageAuthorError):
+            code, detail, status = (
+                "message_edit_forbidden",
+                "only the author can edit",
+                403,
+            )
+        elif isinstance(error, MessageDeletionForbiddenError):
+            code, detail, status = (
+                "message_delete_forbidden",
+                "only the author or current group owner can delete",
+                403,
+            )
+        elif isinstance(error, MessageDeletedError):
+            code, detail, status = "message_deleted", "message has been deleted", 409
         elif isinstance(error, UserNotRegisteredError):
             code, detail, status = (
                 "user_not_registered",
@@ -120,6 +153,8 @@ def install_errors(app: FastAPI) -> None:
         GroupCreationConflictError,
         MessageNotFoundError,
         MessageSendConflictError,
+        MessageEditConflictError,
+        MessageVersionConflictError,
         UserNotRegisteredError,
         DomainError,
         InvalidCursorError,

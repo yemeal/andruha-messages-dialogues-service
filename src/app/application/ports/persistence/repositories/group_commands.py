@@ -1,8 +1,11 @@
 from typing import Protocol
 from uuid import UUID
 
-from app.application.dto.messages import EditGroupMessageTextResult
+from app.application.dto.messages import EditGroupMessageTextResult, MessageTombstoneDTO
 from app.application.ports.persistence.models import (
+    DeleteMessageAcceptance,
+    DeleteMessageIntent,
+    DialogSnapshot,
     GroupCreationAcceptance,
     GroupCreationIntent,
     GroupEditAcceptance,
@@ -171,11 +174,21 @@ class GroupMessageRepositoryProtocol(GroupCommitRepositoryProtocol, Protocol):
         ...
 
 
-class GroupEditRepositoryProtocol(GroupCommitRepositoryProtocol, Protocol):
+class MessageChangeRepositoryProtocol[Snapshot: DialogSnapshot](Protocol):
+    async def get_by_id(self, dialog_id: UUID) -> Snapshot | None: ...
+
+    async def try_commit(
+        self, expected: Snapshot, mutation: None, *, command_id: UUID
+    ) -> bool: ...
+
     async def get_message_by_id(
         self, dialog_id: UUID, message_id: UUID, *, at_revision: int
     ) -> Message | None: ...
 
+
+class MessageEditRepositoryProtocol[Snapshot: DialogSnapshot](
+    MessageChangeRepositoryProtocol[Snapshot], Protocol
+):
     async def get_edit_result(
         self, dialog_id: UUID, command_id: UUID, *, at_revision: int
     ) -> GroupEditAcceptance | None:
@@ -184,7 +197,7 @@ class GroupEditRepositoryProtocol(GroupCommitRepositoryProtocol, Protocol):
 
     async def try_commit_edit(
         self,
-        expected: GroupSnapshot,
+        expected: Snapshot,
         candidate: Message | None,
         *,
         command_id: UUID,
@@ -200,6 +213,32 @@ class GroupEditRepositoryProtocol(GroupCommitRepositoryProtocol, Protocol):
         replacing the saved result or changing message version/edit time.
         """
         ...
+
+
+class GroupEditRepositoryProtocol(
+    GroupCommitRepositoryProtocol,
+    MessageEditRepositoryProtocol[GroupSnapshot],
+    Protocol,
+):
+    """Group commands with the shared editing contract."""
+
+
+class MessageDeleteRepositoryProtocol[Snapshot: DialogSnapshot](
+    MessageChangeRepositoryProtocol[Snapshot], Protocol
+):
+    async def get_delete_result(
+        self, dialog_id: UUID, command_id: UUID, *, at_revision: int
+    ) -> DeleteMessageAcceptance | None: ...
+
+    async def try_commit_delete(
+        self,
+        expected: Snapshot,
+        candidate: Message | None,
+        *,
+        command_id: UUID,
+        intent: DeleteMessageIntent,
+        result: MessageTombstoneDTO,
+    ) -> bool: ...
 
 
 class GroupMetadataRepositoryProtocol(GroupRevisionRepositoryProtocol, Protocol):

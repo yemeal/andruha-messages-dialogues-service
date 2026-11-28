@@ -3,12 +3,12 @@
 import asyncio
 from contextlib import suppress
 from itertools import batched
-from uuid import UUID, uuid5
+from uuid import UUID
 
 from cassandra.cluster import Session
 from pydantic import BaseModel, Field, ValidationError
 
-from app.application.events.factory import EventFactory
+from app.application.events.factory import EventFactory, message_event_for_recipient
 from app.application.exceptions.dependencies import StorageUnavailableError
 from app.application.exceptions.groups import (
     GroupReadConflictError,
@@ -41,6 +41,13 @@ from app.infrastructure.persistence.cassandra.projections.views import (
 )
 from app.infrastructure.persistence.cassandra.recovery.outbox import CassandraOutbox
 from app.infrastructure.persistence.cassandra.recovery.work import CassandraWork
+from app.infrastructure.persistence.cassandra.repositories.group_commands import (
+    dialog_from_state,
+)
+from app.infrastructure.persistence.cassandra.repositories.message_changes import (
+    CassandraMessageChanges,
+    pending_message_changes,
+)
 
 MAX_SEND_ATTEMPTS = 32
 MAX_WORKING_COMMANDS = 256
@@ -89,14 +96,7 @@ class SendAcceptance(BaseModel):
         template = self.created_template
         if template is None:
             raise StorageUnavailableError("Group recipient envelope is missing")
-        event_id = uuid5(template.id, str(user_id))
-        payload = template.payload | {
-            "eventId": str(event_id),
-            "payload": template.payload["payload"] | {"targetUserId": str(user_id)},
-        }
-        return template.model_copy(
-            update={"id": event_id, "key": str(user_id), "payload": payload}
-        )
+        return message_event_for_recipient(template, user_id)
 
 
 class _Progress(BaseModel):
@@ -112,11 +112,8 @@ def send_identity(key: MessageSendKey) -> str:
 
 
 def require_same_send(existing: Message, candidate: Message) -> None:
-    if (
-        existing.dialog_id != candidate.dialog_id
-        or existing.send_key != candidate.send_key
-        or existing.content.attachments != candidate.content.attachments
-        or (not existing.is_edited and existing.content != candidate.content)
+    if candidate.content is None or not existing.matches_send(
+        candidate.dialog_id, candidate.send_key, candidate.content
     ):
         raise MessageSendConflictError()
 
@@ -135,6 +132,7 @@ class CassandraMessages:
         )
         self.timeout = timeout_seconds
         self.views = CassandraMessageViews(self.session)
+        self.changes = CassandraMessageChanges(self.views)
         self.outbox = CassandraOutbox(self.session)
         self.work = CassandraWork(self.session, kind="sends")
         self.events = EventFactory()
@@ -206,16 +204,6 @@ class CassandraMessages:
     async def _accepted(self, message: Message) -> SendAcceptance | None:
         return await self._working(message) or await self._archived(message.send_key)
 
-    @staticmethod
-    def _dialog(head: _Head) -> DirectDialog | SavedDialog | GroupDialog:
-        if head.command_kind == "DIRECT":
-            return DirectDialog.model_validate_json(head.payload)
-        if head.command_kind == "SAVED":
-            return SavedDialog.model_validate_json(head.payload)
-        if head.command_kind in (None, "GROUP"):
-            return GroupDialog.model_validate_json(head.payload)
-        raise StorageUnavailableError("Unknown canonical dialog kind")
-
     async def _accept(
         self, reserved: Message, expected_revision: int | None = None
     ) -> Message:
@@ -229,7 +217,7 @@ class CassandraMessages:
             existing = existing or await self._archived(reserved.send_key)
             if existing is not None:
                 return await self._complete(existing, task_key=task_key)
-            dialog = self._dialog(head)
+            dialog = dialog_from_state(head.command_kind, head.payload)
             if expected_revision is not None and head.revision != expected_revision:
                 # Make the successor discoverable before retiring this revision.
                 # An excluded sender has no authorized successor.
@@ -421,7 +409,7 @@ class CassandraMessages:
         message = accepted.message
         if dialog is None and await self._archived(message.send_key) is None:
             head = await self._head(message.dialog_id)
-            dialog = self._dialog(head)
+            dialog = dialog_from_state(head.command_kind, head.payload)
         if dialog is not None:
             await self.views.store_message(message)
             await self._deliver(accepted.events, dialog, message)
@@ -445,7 +433,13 @@ class CassandraMessages:
                 raise StorageUnavailableError("Send projections were not confirmed")
         await self._retire(accepted)
         await self.work.remove(task_key, message.send_key.model_dump_json())
-        return message
+        return await self._current_send(message)
+
+    async def _current_send(self, message: Message) -> Message:
+        current = await self.views.get_message(message.dialog_id, message.id)
+        if current is None:
+            raise StorageUnavailableError("Accepted message projection is missing")
+        return current
 
     async def get_by_send_key(self, send_key: MessageSendKey) -> Message | None:
         try:
@@ -454,7 +448,7 @@ class CassandraMessages:
                 return None
             reserved, archived = record
             if archived:
-                return reserved
+                return await self._current_send(reserved)
             return await self._accept(reserved)
         except (*DRIVER_ERRORS, ValidationError) as error:
             raise StorageUnavailableError("Send read unavailable") from error
@@ -470,13 +464,12 @@ class CassandraMessages:
         if reserved.dialog_id != dialog_id:
             raise MessageSendConflictError()
         if archived:
-            return reserved
+            return await self._current_send(reserved)
         accepted = await self._working(reserved)
         if accepted is None:
             return None
         # The original attempt remains discoverable until its archive is durable.
-        await self._complete(accepted, task_key=send_identity(key))
-        return accepted.message
+        return await self._complete(accepted, task_key=send_identity(key))
 
     async def get_last_position(self, dialog_id: UUID) -> int:
         try:
@@ -515,9 +508,12 @@ class CassandraMessages:
                 if record is None:
                     raise StorageUnavailableError("Send reservation outcome is unknown")
                 reserved, archived = record
-                require_same_send(reserved, message)
                 if archived:
-                    return reserved
+                    current = await self._current_send(reserved)
+                    require_same_send(current, message)
+                    return current
+                current = await self.views.get_message(reserved.dialog_id, reserved.id)
+                require_same_send(current or reserved, message)
             return await self._accept(reserved, expected_revision)
         except (*DRIVER_ERRORS, ValidationError) as error:
             raise StorageUnavailableError("Message storage unavailable") from error
@@ -530,6 +526,7 @@ class CassandraMessages:
     @storage_boundary
     async def repair_pending(self, *, limit: int = 32) -> int:
         repaired = await self.views.groups.repair_pending(limit)
+        repaired += await self.changes.repair_pending(limit)
         for task in await self.work.pending(limit=limit):
             key = MessageSendKey.model_validate_json(task.payload)
             record = await self._reservation(key)
@@ -593,6 +590,10 @@ class CassandraMessages:
             overlay = (
                 await self._pending_messages(dialog_id) if head.pending_count else []
             )
+            if head.pending_count:
+                overlay.extend(
+                    (await pending_message_changes(self.session, dialog_id)).values()
+                )
             final = await self.session.execute(
                 serial_read(
                     "SELECT revision FROM canonical_rows WHERE dialog_id=%s AND row_key='state'",
@@ -606,11 +607,14 @@ class CassandraMessages:
                 != head.revision
             ):
                 continue
-            by_position = {
-                item.position.value: item
-                for item in (*items, *overlay)
-                if after < item.position.value <= ceiling
-            }
+            by_position: dict[int, Message] = {}
+            for item in (*items, *overlay):
+                position = item.position.value
+                if after < position <= ceiling and (
+                    position not in by_position
+                    or item.version > by_position[position].version
+                ):
+                    by_position[position] = item
             return tuple(
                 by_position[pos] for pos in sorted(by_position)[:limit]
             ), ceiling
