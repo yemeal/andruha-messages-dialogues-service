@@ -1,13 +1,13 @@
 from dataclasses import dataclass
 
 from app.application.commands.groups.limits import MAX_GROUP_COMMAND_ATTEMPTS
-from app.application.dto.reading import DialogSummary
+from app.application.dto.dialogues import DialogSummary
 from app.application.exceptions.dependencies import StorageUnavailableError
 from app.application.ports.identity.member_profiles import (
     MemberProfile,
     MemberProfilesProtocol,
 )
-from app.application.ports.reading import UserReadsProtocol
+from app.application.ports.queries.dialogues import DialogCardReadsProtocol
 from app.application.queries.dialogues.get_dialog_by_id.query import GetDialogByIdQuery
 from app.application.queries.dialogues.get_dialog_kind.handler import (
     GetDialogKindHandler,
@@ -25,7 +25,7 @@ class GetDialogByIdHandler:
     def __init__(
         self,
         get_dialog_kind: GetDialogKindHandler,
-        users: UserReadsProtocol,
+        users: DialogCardReadsProtocol,
         profiles: MemberProfilesProtocol | None = None,
     ) -> None:
         self._get_dialog_kind = get_dialog_kind

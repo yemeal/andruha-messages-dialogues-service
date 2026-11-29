@@ -1,4 +1,4 @@
-"""First real Cassandra slice: canonical group creation and membership CAS."""
+"""Создаёт группы и условно сохраняет изменения состава по их ревизии."""
 
 from collections.abc import Awaitable, Callable
 from itertools import batched
@@ -31,6 +31,7 @@ from app.application.ports.persistence.models import (
 from app.application.ports.persistence.repositories.dialog_lookup import DialogKind
 from app.domain.aggregates.direct_dialog import DirectDialog
 from app.domain.aggregates.group_dialog import GroupDialog
+from app.domain.aggregates.receipt_watermark import ReceiptWatermark
 from app.domain.aggregates.saved_dialog import SavedDialog
 from app.infrastructure.persistence.cassandra.driver.async_session import (
     AsyncCassandraSession,
@@ -55,6 +56,10 @@ MEMBERSHIP_INTENT = TypeAdapter(GroupMembershipIntent)
 METADATA_INTENT = TypeAdapter(GroupMetadataIntent)
 OWNERSHIP_INTENT = TypeAdapter(GroupOwnershipIntent)
 MAX_WORKING_COMMANDS = 256
+
+
+def watermark_key(reader_id: UUID) -> str:
+    return f"watermark:{reader_id}"
 
 
 class _SnapshotRow(BaseModel):
@@ -564,6 +569,8 @@ class CassandraGroupCommands:
         result_json: str,
         *,
         dialog_payload: str | None = None,
+        watermark: ReceiptWatermark | None = None,
+        expected_watermark_version: int = 0,
     ) -> bool:
         async def commit() -> bool:
             head = await self._admission_head(dialog_id, revision)
@@ -576,6 +583,36 @@ class CassandraGroupCommands:
                 return False
             payload_assignment = ", payload=%s" if dialog_payload is not None else ""
             payload_args = (dialog_payload,) if dialog_payload is not None else ()
+            watermark_statement = ""
+            watermark_args: tuple[object, ...] = ()
+            if watermark is not None:
+                row_key = watermark_key(watermark.user_id)
+                payload = watermark.model_dump_json()
+                if expected_watermark_version == 0:
+                    watermark_statement = (
+                        "INSERT INTO canonical_rows (dialog_id, row_key, revision, payload, result) "
+                        "VALUES (%s, %s, %s, %s, %s) IF NOT EXISTS; "
+                    )
+                    watermark_args = (
+                        dialog_id,
+                        row_key,
+                        watermark.version,
+                        payload,
+                        str(command_id),
+                    )
+                else:
+                    watermark_statement = (
+                        "UPDATE canonical_rows SET revision=%s, payload=%s, result=%s "
+                        "WHERE dialog_id=%s AND row_key=%s IF revision=%s; "
+                    )
+                    watermark_args = (
+                        watermark.version,
+                        payload,
+                        str(command_id),
+                        dialog_id,
+                        row_key,
+                        expected_watermark_version,
+                    )
             result = await self._session.execute(
                 _write(
                     "BEGIN BATCH "
@@ -584,6 +621,7 @@ class CassandraGroupCommands:
                     "INSERT INTO canonical_rows "
                     "(dialog_id, row_key, command_kind, revision, intent, result) "
                     "VALUES (%s, %s, %s, %s, %s, %s) IF NOT EXISTS; "
+                    f"{watermark_statement}"
                     "APPLY BATCH",
                     partition=dialog_id,
                 ),
@@ -599,6 +637,7 @@ class CassandraGroupCommands:
                     revision + 1,
                     intent_json,
                     result_json,
+                    *watermark_args,
                 ),
                 timeout=self._timeout,
             )

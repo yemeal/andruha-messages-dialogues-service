@@ -1,4 +1,4 @@
-"""Versioned text messaging API; the actor always comes from the verified JWT."""
+"""HTTP API диалогов и сообщений с идентификацией пользователя по проверенному JWT."""
 
 from datetime import datetime
 from typing import Annotated, Literal, Self
@@ -24,6 +24,7 @@ from app.application.commands.dialogues.create_saved.command import (
     CreateSavedDialogCommand,
 )
 from app.application.commands.groups.add_member.command import AddGroupMemberCommand
+from app.application.commands.groups.advance_receipt.command import ReceiptKind
 from app.application.commands.groups.create_group.command import (
     CreateGroupDialogCommand,
 )
@@ -36,21 +37,24 @@ from app.application.commands.groups.rename import RenameGroupDialogCommand
 from app.application.commands.groups.transfer_ownership import (
     TransferGroupOwnershipCommand,
 )
+from app.application.commands.messaging.advance_receipt_facade import (
+    AdvanceReceiptFacadeCommand,
+)
 from app.application.commands.messaging.delete_message.command import (
     DeleteMessageCommand,
 )
 from app.application.commands.messaging.send_message_facade import (
     SendMessageFacadeCommand,
 )
+from app.application.dto.dialogues import DialogSummary
 from app.application.dto.groups import GroupDialogDTO
 from app.application.dto.messages import (
     MessageDTO,
     MessageSnapshotDTO,
     MessageTombstoneDTO,
 )
-from app.application.dto.reading import DialogSummary
+from app.application.dto.receipts import ReceiptCheckpointDTO, ReceiptWatermarkDTO
 from app.application.exceptions.dependencies import StorageUnavailableError
-from app.application.ports.reading import MAX_PAGE_SIZE
 from app.application.queries.dialogues.get_dialog_by_id.query import GetDialogByIdQuery
 from app.application.queries.dialogues.get_dialog_list.query import GetDialogListQuery
 from app.application.queries.dialogues.get_message_by_id.query import (
@@ -59,13 +63,18 @@ from app.application.queries.dialogues.get_message_by_id.query import (
 from app.application.queries.dialogues.get_message_history.query import (
     GetMessageHistoryQuery,
 )
+from app.application.queries.dialogues.get_message_readers.query import (
+    GetMessageReadersQuery,
+)
 from app.application.queries.dialogues.get_sync_events.query import GetSyncEventsQuery
 from app.application.queries.groups.get_group_by_id.query import GetGroupByIdQuery
+from app.application.queries.limits import MAX_PAGE_SIZE
 from app.domain.limits import (
     MAX_GROUP_MEMBERS,
     MAX_GROUP_TITLE_LENGTH,
     MAX_MESSAGE_TEXT_LENGTH,
 )
+from app.domain.policies.message_delivery import MessageDeliveryStatus
 from app.infrastructure.bootstrap.messaging import MessagingRuntime
 from app.infrastructure.security.access_tokens import InvalidAccessTokenError
 
@@ -134,6 +143,59 @@ class EditTextRequest(HTTPModel):
     text: str | None = Field(max_length=MAX_MESSAGE_TEXT_LENGTH)
 
 
+class AdvanceReceiptRequest(HTTPModel):
+    kind: ReceiptKind
+    through_message_id: UUID
+
+
+class ReceiptCheckpointResponse(HTTPModel):
+    message_id: UUID
+    position: int
+
+    @classmethod
+    def from_dto(cls, value: ReceiptCheckpointDTO | None) -> Self | None:
+        if value is None:
+            return None
+        return cls(message_id=value.message_id, position=value.position)
+
+
+class ReceiptWatermarkResponse(HTTPModel):
+    watermark_id: UUID
+    dialog_id: UUID
+    reader_id: UUID
+    status_version: int
+    delivered_through: ReceiptCheckpointResponse | None
+    read_through: ReceiptCheckpointResponse | None
+
+    @classmethod
+    def from_dto(cls, value: ReceiptWatermarkDTO) -> Self:
+        return cls(
+            watermark_id=value.id,
+            dialog_id=value.dialog_id,
+            reader_id=value.user_id,
+            status_version=value.version,
+            delivered_through=ReceiptCheckpointResponse.from_dto(
+                value.delivered_through
+            ),
+            read_through=ReceiptCheckpointResponse.from_dto(value.read_through),
+        )
+
+
+class AdvanceReceiptResponse(HTTPModel):
+    watermark: ReceiptWatermarkResponse
+    changed: bool
+
+
+class MessageReaderResponse(HTTPModel):
+    reader_id: UUID
+    status_version: int
+
+
+class MessageReadersResponse(HTTPModel):
+    items: tuple[MessageReaderResponse, ...]
+    next_cursor: str | None
+
+
 class MessageResponse(HTTPModel):
     message_id: UUID
     dialog_id: UUID
@@ -146,9 +208,14 @@ class MessageResponse(HTTPModel):
     sent_at: datetime
     edited_at: datetime | None
     is_edited: bool
+    delivery_status: MessageDeliveryStatus | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @classmethod
-    def from_dto(cls, message: MessageDTO) -> Self:
+    def from_dto(
+        cls, message: MessageDTO, delivery_status: MessageDeliveryStatus | None = None
+    ) -> Self:
         return cls(
             message_id=message.id,
             dialog_id=message.dialog_id,
@@ -161,6 +228,7 @@ class MessageResponse(HTTPModel):
             sent_at=message.created_at,
             edited_at=message.edited_at,
             is_edited=message.is_edited,
+            delivery_status=delivery_status,
         )
 
 
@@ -186,7 +254,9 @@ MessageView = Annotated[Literal["v1", "tombstones-v1"], Query(alias="messageView
 
 
 def message_response(
-    message: MessageSnapshotDTO, view: MessageView
+    message: MessageSnapshotDTO,
+    view: MessageView,
+    delivery_status: MessageDeliveryStatus | None = None,
 ) -> MessageSnapshotResponse:
     if isinstance(message, MessageTombstoneDTO):
         if view == "tombstones-v1":
@@ -194,7 +264,7 @@ def message_response(
         if message.legacy_message is None:
             raise StorageUnavailableError("Deleted message metadata is unavailable")
         return MessageResponse.from_dto(message.legacy_message)
-    return MessageResponse.from_dto(message)
+    return MessageResponse.from_dto(message, delivery_status)
 
 
 class DialogResponse(HTTPModel):
@@ -258,6 +328,9 @@ class SyncResponseEntry(HTTPModel):
     type: str
     dialog_id: UUID
     message: MessageSnapshotResponse | None
+    receipt: ReceiptWatermarkResponse | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class SyncResponse(HTTPModel):
@@ -295,6 +368,7 @@ Actor = Annotated[UUID, Depends(get_actor)]
 Limit = Annotated[int, Query(ge=1, le=MAX_PAGE_SIZE)]
 Cursor = Annotated[str | None, Query(max_length=2048)]
 View = Literal["v1", "groups-v1"]
+ReceiptView = Annotated[Literal["watermarks-v1"] | None, Query(alias="receiptView")]
 
 
 @router.post("/groups", response_model=GroupResponse)
@@ -461,9 +535,12 @@ async def sync(
     limit: Limit = 50,
     view: View = "v1",
     message_view: MessageView = "v1",
+    receipt_view: ReceiptView = None,
 ) -> SyncResponse:
     response.headers["Cache-Control"] = "no-store"
     scope = "sync:sequence:asc" if view == "v1" else "sync:sequence:asc:groups-v1"
+    if receipt_view is not None:
+        scope += f":{receipt_view}"
     decoded = runtime.cursors.decode(cursor, actor, scope) if cursor else None
     batch = await runtime.get_sync_events(
         GetSyncEventsQuery(
@@ -472,6 +549,7 @@ async def sync(
             through=decoded.through if decoded else None,
             limit=limit,
             include_groups=view == "groups-v1",
+            include_receipts=receipt_view is not None,
         )
     )
     after = batch.scanned_through
@@ -485,6 +563,9 @@ async def sync(
                 dialog_id=item.dialog_id,
                 message=message_response(item.message, message_view)
                 if item.message
+                else None,
+                receipt=ReceiptWatermarkResponse.from_dto(item.receipt)
+                if item.receipt is not None
                 else None,
             )
             for item in batch.items
@@ -595,6 +676,29 @@ async def send(
     return SentResponse(message=message_response(result.message, message_view))
 
 
+@router.post("/{dialog_id}/receipts", response_model=AdvanceReceiptResponse)
+async def advance_receipt(
+    dialog_id: UUID,
+    body: AdvanceReceiptRequest,
+    actor: Actor,
+    runtime: Runtime,
+    response: Response,
+) -> AdvanceReceiptResponse:
+    response.headers["Cache-Control"] = "private, no-store"
+    result = await runtime.advance_receipt(
+        AdvanceReceiptFacadeCommand(
+            actor_id=actor,
+            dialog_id=dialog_id,
+            kind=body.kind,
+            through_message_id=body.through_message_id,
+        )
+    )
+    return AdvanceReceiptResponse(
+        watermark=ReceiptWatermarkResponse.from_dto(result.watermark),
+        changed=result.changed,
+    )
+
+
 @router.get("/{dialog_id}/messages", response_model=HistoryResponse)
 async def history(
     dialog_id: UUID,
@@ -604,6 +708,7 @@ async def history(
     cursor: Cursor = None,
     limit: Limit = 50,
     message_view: MessageView = "v1",
+    receipt_view: ReceiptView = None,
 ) -> HistoryResponse:
     response.headers["Cache-Control"] = "private, no-store"
     scope = f"history:{dialog_id}:position:asc"
@@ -615,11 +720,19 @@ async def history(
             after=decoded.after if decoded else 0,
             through=decoded.through if decoded else None,
             limit=limit,
+            include_receipts=receipt_view is not None,
         )
     )
     after = page.items[-1].position if page.items else (decoded.after if decoded else 0)
     return HistoryResponse(
-        items=tuple(message_response(item, message_view) for item in page.items),
+        items=tuple(
+            message_response(item, message_view, status)
+            for item, status in zip(
+                page.items,
+                page.delivery_statuses or (None,) * len(page.items),
+                strict=True,
+            )
+        ),
         next_cursor=runtime.cursors.encode(
             actor, scope, after=after, through=page.through
         )
@@ -695,4 +808,43 @@ async def message(
             )
         ),
         message_view,
+    )
+
+
+@router.get(
+    "/{dialog_id}/messages/{message_id}/readers", response_model=MessageReadersResponse
+)
+async def message_readers(
+    dialog_id: UUID,
+    message_id: UUID,
+    actor: Actor,
+    runtime: Runtime,
+    response: Response,
+    cursor: Cursor = None,
+    limit: Limit = 50,
+) -> MessageReadersResponse:
+    response.headers["Cache-Control"] = "private, no-store"
+    scope = f"readers:{dialog_id}:{message_id}:reader-id:asc"
+    decoded = runtime.cursors.decode(cursor, actor, scope) if cursor else None
+    page = await runtime.get_message_readers(
+        GetMessageReadersQuery(
+            actor_id=actor,
+            dialog_id=dialog_id,
+            message_id=message_id,
+            after=UUID(int=decoded.after) if decoded else None,
+            limit=limit,
+        )
+    )
+    return MessageReadersResponse(
+        items=tuple(
+            MessageReaderResponse(
+                reader_id=item.reader_id, status_version=item.status_version
+            )
+            for item in page.items
+        ),
+        next_cursor=runtime.cursors.encode(
+            actor, scope, after=page.next_after.int, through=None
+        )
+        if page.next_after is not None
+        else None,
     )

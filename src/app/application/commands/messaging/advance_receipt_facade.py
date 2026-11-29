@@ -25,6 +25,10 @@ from app.application.ports.persistence.repositories.dialog_lookup import (
     DialogKind,
     DialogLookupProtocol,
 )
+from app.application.queries.dialogues.get_dialog_kind.handler import (
+    GetDialogKindHandler,
+)
+from app.application.queries.dialogues.get_dialog_kind.query import GetDialogKindQuery
 
 
 class AdvanceReceiptFacadeResult(BaseDTO):
@@ -34,7 +38,7 @@ class AdvanceReceiptFacadeResult(BaseDTO):
 
 
 class AdvanceReceiptFacadeCommand(BaseCommand[AdvanceReceiptFacadeResult]):
-    """Единая команда продвижения границ доставки/прочтения с маршрутизацией по dialog_id."""
+    """Подтверждение доставки или прочтения с маршрутизацией по ID диалога."""
 
     dialog_id: UUID
     actor_id: UUID
@@ -48,10 +52,13 @@ class AdvanceReceiptFacadeHandler:
         dialog_lookup: DialogLookupProtocol,
         advance_direct: AdvanceDirectReceiptHandler,
         advance_group: AdvanceGroupReceiptHandler,
+        *,
+        dialog_access: GetDialogKindHandler | None = None,
     ) -> None:
         self._dialog_lookup = dialog_lookup
         self._advance_direct = advance_direct
         self._advance_group = advance_group
+        self._dialog_access = dialog_access
 
     async def __call__(
         self, command: AdvanceReceiptFacadeCommand
@@ -61,6 +68,12 @@ class AdvanceReceiptFacadeHandler:
             raise DialogNotFoundError(command.dialog_id)
 
         if kind is DialogKind.SAVED:
+            if self._dialog_access is not None:
+                await self._dialog_access(
+                    GetDialogKindQuery(
+                        actor_id=command.actor_id, dialog_id=command.dialog_id
+                    )
+                )
             raise ReceiptsNotSupportedError(command.dialog_id)
 
         if kind is DialogKind.DIRECT:
@@ -79,7 +92,7 @@ class AdvanceReceiptFacadeHandler:
             )
 
         if kind is DialogKind.GROUP:
-            result = await self._advance_group(
+            group_result = await self._advance_group(
                 AdvanceGroupReceiptCommand(
                     dialog_id=command.dialog_id,
                     actor_id=command.actor_id,
@@ -88,8 +101,8 @@ class AdvanceReceiptFacadeHandler:
                 )
             )
             return AdvanceReceiptFacadeResult(
-                watermark=result.watermark,
-                changed=result.changed,
+                watermark=group_result.watermark,
+                changed=group_result.changed,
                 dialog_kind=kind,
             )
 

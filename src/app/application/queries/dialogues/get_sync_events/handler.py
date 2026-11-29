@@ -1,14 +1,14 @@
 from app.application.commands.groups.limits import MAX_GROUP_COMMAND_ATTEMPTS
-from app.application.dto.reading import SyncBatch
+from app.application.dto.sync import SyncBatch
 from app.application.exceptions.dependencies import StorageUnavailableError
 from app.application.exceptions.groups import GroupReadConflictError
 from app.application.ports.projections.dialogues import GroupDepartureEvent
-from app.application.ports.reading import UserReadsProtocol
+from app.application.ports.queries.sync import UserSyncReadsProtocol
 from app.application.queries.dialogues.get_sync_events.query import GetSyncEventsQuery
 
 
 class GetSyncEventsHandler:
-    def __init__(self, users: UserReadsProtocol) -> None:
+    def __init__(self, users: UserSyncReadsProtocol) -> None:
         self._users = users
 
     async def __call__(self, query: GetSyncEventsQuery) -> SyncBatch:
@@ -18,9 +18,14 @@ class GetSyncEventsHandler:
             through=query.through,
             limit=query.limit,
         )
+        entries = (
+            batch.items
+            if query.include_receipts
+            else tuple(item for item in batch.items if item.receipt is None)
+        )
         group_entries = tuple(
             item
-            for item in batch.items
+            for item in entries
             if item.group_scoped or item.type.startswith("group.")
         )
         for _ in range(MAX_GROUP_COMMAND_ATTEMPTS):
@@ -38,7 +43,7 @@ class GetSyncEventsHandler:
             }
             visible = tuple(
                 item
-                for item in batch.items
+                for item in entries
                 if (not item.group_scoped and not item.type.startswith("group."))
                 or (
                     query.include_groups

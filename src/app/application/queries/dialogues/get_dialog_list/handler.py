@@ -1,10 +1,10 @@
-from app.application.dto.reading import DialogBatch
-from app.application.ports.reading import UserReadsProtocol
+from app.application.dto.dialogues import DialogBatch
+from app.application.ports.queries.dialogues import DialogCardReadsProtocol
 from app.application.queries.dialogues.get_dialog_list.query import GetDialogListQuery
 
 
 class GetDialogListHandler:
-    def __init__(self, users: UserReadsProtocol) -> None:
+    def __init__(self, users: DialogCardReadsProtocol) -> None:
         self._users = users
 
     async def __call__(self, query: GetDialogListQuery) -> DialogBatch:
