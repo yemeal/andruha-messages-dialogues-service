@@ -1,8 +1,8 @@
 """Discover group projection work across restarts and fence each prepared mutation."""
 
 import asyncio
+from dataclasses import replace
 from hashlib import sha256
-from itertools import batched
 from typing import TYPE_CHECKING, Literal
 from uuid import UUID
 
@@ -20,10 +20,7 @@ from app.application.ports.persistence.models import (
 from app.application.ports.projections.dialogues import GroupDepartureEvent
 from app.domain.aggregates.group_dialog import GroupDialog
 from app.infrastructure.persistence.cassandra.driver.records import storage_boundary
-from app.infrastructure.persistence.cassandra.limits import (
-    GROUP_READ_CONCURRENCY,
-    MAX_ATTEMPTS,
-)
+from app.infrastructure.persistence.cassandra.limits import MAX_ATTEMPTS
 from app.infrastructure.persistence.cassandra.projections.journal import (
     GroupChangeNotice,
 )
@@ -55,7 +52,7 @@ class PreparedChange(BaseModel):
 
 class RecoverableGroupCommands(CassandraGroupCommands):
     def __init__(self, views: CassandraMessageViews) -> None:
-        super().__init__(views.session, archive_when_full=True)
+        super().__init__(views.session)
         self.views = views
         self.work = CassandraWork(views.session, kind="group-changes")
 
@@ -74,9 +71,14 @@ class RecoverableGroupCommands(CassandraGroupCommands):
         accepted = await super().create_or_get_group(
             group, command_id=command_id, intent=intent
         )
-        await self._project_creation(group.id)
-        await self.work.remove(task.key)
-        return accepted
+        return replace(accepted, recovery_key=task.key)
+
+    @storage_boundary
+    async def complete_creation_projection(
+        self, accepted: GroupCreationAcceptance
+    ) -> None:
+        if accepted.recovery_key is not None:
+            await self.work.remove(accepted.recovery_key)
 
     async def _project_creation(self, dialog_id: UUID) -> None:
         current = await self.get_by_id(dialog_id)
@@ -95,6 +97,8 @@ class RecoverableGroupCommands(CassandraGroupCommands):
         kind: str,
         intent_json: str,
     ) -> bool:
+        if await self._admission_head(candidate.id, expected.revision) is None:
+            return False
         task = PreparedChange(
             candidate=candidate,
             command_id=command_id,
@@ -126,7 +130,9 @@ class RecoverableGroupCommands(CassandraGroupCommands):
                 current = await self.get_by_id(dialog_id)
                 if current is None:
                     raise StorageUnavailableError("Accepted group missing")
-                await self._project_change(task, result, current.dialog)
+                await self._project_change(
+                    task, result, current.dialog, tracked=working
+                )
                 if not working:
                     break
                 if await self.archive_command(
@@ -140,9 +146,14 @@ class RecoverableGroupCommands(CassandraGroupCommands):
         await self.work.remove(work_key)
 
     async def _project_change(
-        self, task: PreparedChange, result: GroupDialogDTO, current: GroupDialog
+        self,
+        task: PreparedChange,
+        result: GroupDialogDTO,
+        current: GroupDialog,
+        *,
+        tracked: bool,
     ) -> None:
-        observers = set(result.members) & current.members
+        observers = set(result.members)
         event: Literal[
             "group.members_changed", "group.renamed", "group.ownership_transferred"
         ]
@@ -160,7 +171,7 @@ class RecoverableGroupCommands(CassandraGroupCommands):
                 await self.views.ensure_removal_notice(
                     intent.user_id, current.id, task.command_id, departure
                 )
-            observers.discard(intent.user_id)
+                observers.discard(intent.user_id)
             event = "group.members_changed"
         else:
             event = (
@@ -174,10 +185,23 @@ class RecoverableGroupCommands(CassandraGroupCommands):
             sequence=0,
             event_type=event,
         )
-        for chunk in batched(sorted(observers), GROUP_READ_CONCURRENCY, strict=False):
+
+        async def publish(chunk: tuple[UUID, ...]) -> None:
             await asyncio.gather(
-                *(self.views.journal.append(uid, notice) for uid in chunk)
+                *(
+                    self.views.journal.append(uid, notice)
+                    for uid in chunk
+                    if uid in current
+                )
             )
+
+        await self.publish_in_batches(
+            current.id,
+            task.command_id,
+            tuple(sorted(observers)),
+            publish,
+            tracked=tracked,
+        )
 
     @storage_boundary
     async def repair_pending(self, limit: int) -> int:

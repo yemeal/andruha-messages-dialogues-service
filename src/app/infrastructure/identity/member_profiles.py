@@ -4,16 +4,11 @@ from itertools import batched
 from uuid import UUID
 
 import httpx2
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import TypeAdapter, ValidationError
+
+from app.application.ports.identity.member_profiles import MemberProfile
 
 PROFILE_BATCH_SIZE = 100
-
-
-class MemberProfile(BaseModel):
-    user_id: UUID
-    display_name: str
-    avatar_key: str | None
-
 
 _PROFILES = TypeAdapter(list[MemberProfile])
 
@@ -23,14 +18,14 @@ class HTTPMemberProfiles:
         self.client = client
 
     async def read(
-        self, members: tuple[UUID, ...], authorization: str
+        self, members: tuple[UUID, ...], viewer_credential: str
     ) -> tuple[MemberProfile, ...]:
         profiles = []
         for batch in batched(members, PROFILE_BATCH_SIZE, strict=False):
             try:
                 response = await self.client.post(
                     "/api/v1/profiles/batch",
-                    headers={"Authorization": authorization},
+                    headers={"Authorization": viewer_credential},
                     json={"user_ids": [str(uid) for uid in batch]},
                 )
                 response.raise_for_status()

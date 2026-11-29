@@ -1,4 +1,4 @@
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from uuid import UUID
 
@@ -11,7 +11,10 @@ from app.application.exceptions.dependencies import StorageUnavailableError
 from app.application.exceptions.groups import GroupCreationConflictError
 from app.application.ports.identity.registered_users import RegisteredUsersProtocol
 from app.application.ports.objects.attachments import AttachmentVerifierProtocol
-from app.application.ports.persistence.models import GroupCreationIntent
+from app.application.ports.persistence.models import (
+    GroupCreationAcceptance,
+    GroupCreationIntent,
+)
 from app.application.ports.persistence.repositories.group_commands import (
     GroupCreationRepositoryProtocol,
 )
@@ -31,12 +34,16 @@ class CreateGroupDialogHandler:
         registered_users: RegisteredUsersProtocol,
         attachments: AttachmentVerifierProtocol,
         clock: Callable[[], datetime],
+        *,
+        complete_projection: Callable[[GroupCreationAcceptance], Awaitable[None]]
+        | None = None,
     ) -> None:
         self._groups = groups
         self._projections = projections
         self._registered_users = registered_users
         self._attachments = attachments
         self._clock = clock
+        self._complete_projection = complete_projection
 
     async def __call__(
         self, command: CreateGroupDialogCommand
@@ -92,6 +99,8 @@ class CreateGroupDialogHandler:
             *(uid for uid in sorted(group.members) if uid != group.owner_id),
         )
         await ensure_dialog_projections(self._projections, group, projection_users)
+        if self._complete_projection is not None:
+            await self._complete_projection(accepted)
 
         return CreateGroupDialogResult(
             dialog=accepted.result,

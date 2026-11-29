@@ -6,6 +6,7 @@ from app.application.commands.messaging.delete_message.command import (
     DeleteMessageCommand,
 )
 from app.application.dto.messages import MessageTombstoneDTO
+from app.application.exceptions.dependencies import StorageUnavailableError
 from app.application.exceptions.groups import (
     ConcurrentModificationError,
     DialogNotFoundError,
@@ -25,11 +26,16 @@ class DeleteMessageHandler[Snapshot: DialogSnapshot]:
         self,
         messages: MessageDeleteRepositoryProtocol[Snapshot],
         clock: Callable[[], datetime],
+        *,
+        enabled: bool = True,
     ) -> None:
         self._messages = messages
         self._clock = clock
+        self._enabled = enabled
 
     async def __call__(self, command: DeleteMessageCommand) -> MessageTombstoneDTO:
+        if not self._enabled:
+            raise StorageUnavailableError("Message deletion is disabled")
         intent = DeleteMessageIntent(
             dialog_id=command.dialog_id,
             actor_id=command.actor_id,

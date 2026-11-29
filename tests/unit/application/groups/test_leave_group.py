@@ -22,8 +22,7 @@ async def test_leave_group_success(groups, bob_id: UUID, alice_id: UUID, clock) 
         )
     )
 
-    assert bob_id not in result.members
-    assert alice_id in result.members
+    assert result is None
     assert groups.current.dialog.members == frozenset({alice_id})
 
 

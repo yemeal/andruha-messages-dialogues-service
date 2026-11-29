@@ -41,7 +41,11 @@ from app.application.commands.groups.transfer_ownership import (
 from app.application.commands.messaging.delete_message.handler import (
     DeleteMessageHandler,
 )
+from app.application.commands.messaging.send_message_facade import (
+    SendMessageFacadeHandler,
+)
 from app.application.exceptions.dependencies import StorageUnavailableError
+from app.application.ports.identity.member_profiles import MemberProfilesProtocol
 from app.application.ports.identity.registered_users import RegisteredUsersProtocol
 from app.application.queries.dialogues.get_dialog_by_id.handler import (
     GetDialogByIdHandler,
@@ -128,7 +132,9 @@ class MessagingRuntime:
         identity: RegisteredUsersProtocol,
         verifier: AccessTokenVerifier,
         cursors: CursorCodec,
-        profiles: HTTPMemberProfiles | None = None,
+        profiles: MemberProfilesProtocol | None = None,
+        *,
+        message_delete_enabled: bool = True,
     ) -> None:
         self.session = (
             session
@@ -137,7 +143,6 @@ class MessagingRuntime:
         )
         self.verifier = verifier
         self.cursors = cursors
-        self.profiles = profiles
         self.direct = CassandraDirectDialogs(self.session)
         self.saved = CassandraSavedDialogs(self.session)
         self.messages = CassandraMessages(self.session)
@@ -151,7 +156,9 @@ class MessagingRuntime:
         attachments = TextOnlyAttachments()
         self.groups = self.views.groups
         self.edit_message = EditMessageTextHandler(self.messages.changes, utc_now)
-        self.delete_message = DeleteMessageHandler(self.messages.changes, utc_now)
+        self.delete_message = DeleteMessageHandler(
+            self.messages.changes, utc_now, enabled=message_delete_enabled
+        )
         self.rename_group = RenameGroupDialogHandler(self.groups, utc_now)
         self.transfer_ownership = TransferGroupOwnershipHandler(self.groups, utc_now)
         self.leave_group = LeaveGroupHandler(
@@ -164,7 +171,12 @@ class MessagingRuntime:
             self.groups, identity, utc_now, projections=self.views
         )
         self.create_group = CreateGroupDialogHandler(
-            self.groups, self.views, identity, attachments, utc_now
+            self.groups,
+            self.views,
+            identity,
+            attachments,
+            utc_now,
+            complete_projection=self.groups.complete_creation_projection,
         )
         self.send_direct = SendDirectMessageHandler(
             self.direct, self.messages, attachments, utc_now, uuid7
@@ -175,10 +187,15 @@ class MessagingRuntime:
         self.send_group = SendGroupMessageHandler(
             CassandraGroupSends(self.messages), utc_now, uuid7, attachments
         )
+        self.send_message = SendMessageFacadeHandler(
+            self.groups, self.send_direct, self.send_group, self.send_saved
+        )
         self.get_dialog_kind = GetDialogKindHandler(
             self.direct, self.saved, self.groups
         )
-        self.get_dialog_by_id = GetDialogByIdHandler(self.get_dialog_kind, self.views)
+        self.get_dialog_by_id = GetDialogByIdHandler(
+            self.get_dialog_kind, self.views, profiles
+        )
         self.get_group_by_id = GetGroupByIdHandler(self.groups)
         self.get_message_by_id = GetMessageByIdHandler(
             self.get_dialog_kind, self.messages
@@ -256,6 +273,7 @@ async def messaging_runtime(
             verifier,
             cursors,
             HTTPMemberProfiles(profile_client),
+            message_delete_enabled=settings.message_delete_enabled,
         )
         await runtime.validate_schema()
         task = asyncio.create_task(

@@ -6,9 +6,9 @@ from itertools import batched
 from uuid import UUID
 
 from cassandra.cluster import Session
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, ValidationError
 
-from app.application.events.factory import EventFactory, message_event_for_recipient
+from app.application.events.factory import EventFactory
 from app.application.exceptions.dependencies import StorageUnavailableError
 from app.application.exceptions.groups import (
     GroupReadConflictError,
@@ -20,6 +20,7 @@ from app.domain.aggregates.direct_dialog import DirectDialog
 from app.domain.aggregates.group_dialog import GroupDialog
 from app.domain.aggregates.message import Message
 from app.domain.aggregates.saved_dialog import SavedDialog
+from app.domain.exceptions.groups import NotGroupMemberError
 from app.domain.value_objects.message_position import MessagePosition
 from app.domain.value_objects.message_send_key import MessageSendKey
 from app.infrastructure.persistence.cassandra.driver.async_session import (
@@ -34,7 +35,6 @@ from app.infrastructure.persistence.cassandra.driver.statements import (
 from app.infrastructure.persistence.cassandra.limits import (
     GROUP_READ_CONCURRENCY,
     MAX_ATTEMPTS,
-    WORK_CAPACITY,
 )
 from app.infrastructure.persistence.cassandra.projections.views import (
     CassandraMessageViews,
@@ -44,9 +44,12 @@ from app.infrastructure.persistence.cassandra.recovery.work import CassandraWork
 from app.infrastructure.persistence.cassandra.repositories.group_commands import (
     dialog_from_state,
 )
+from app.infrastructure.persistence.cassandra.repositories.message_acceptance import (
+    SendAcceptance,
+    pending_messages,
+)
 from app.infrastructure.persistence.cassandra.repositories.message_changes import (
     CassandraMessageChanges,
-    pending_message_changes,
 )
 
 MAX_SEND_ATTEMPTS = 32
@@ -78,25 +81,6 @@ class _Revision(BaseModel):
 
 class _Result(BaseModel):
     result: str
-
-
-class SendAcceptance(BaseModel):
-    message: Message
-    events: tuple[OutboxMessage, ...]
-
-    # Freeze the wire envelope once, together with the accepted recipient set.
-    group_recipients: tuple[UUID, ...] | None = Field(
-        default=None, exclude_if=lambda v: v is None
-    )
-    created_template: OutboxMessage | None = Field(
-        default=None, exclude_if=lambda v: v is None
-    )
-
-    def recipient_event(self, user_id: UUID) -> OutboxMessage:
-        template = self.created_template
-        if template is None:
-            raise StorageUnavailableError("Group recipient envelope is missing")
-        return message_event_for_recipient(template, user_id)
 
 
 class _Progress(BaseModel):
@@ -444,12 +428,9 @@ class CassandraMessages:
     async def get_by_send_key(self, send_key: MessageSendKey) -> Message | None:
         try:
             record = await self._reservation(send_key)
-            if record is None:
+            if record is None or not record[1]:
                 return None
-            reserved, archived = record
-            if archived:
-                return await self._current_send(reserved)
-            return await self._accept(reserved)
+            return await self._current_send(record[0])
         except (*DRIVER_ERRORS, ValidationError) as error:
             raise StorageUnavailableError("Send read unavailable") from error
 
@@ -463,13 +444,7 @@ class CassandraMessages:
         reserved, archived = record
         if reserved.dialog_id != dialog_id:
             raise MessageSendConflictError()
-        if archived:
-            return await self._current_send(reserved)
-        accepted = await self._working(reserved)
-        if accepted is None:
-            return None
-        # The original attempt remains discoverable until its archive is durable.
-        return await self._complete(accepted, task_key=send_identity(key))
+        return await self._current_send(reserved) if archived else None
 
     async def get_last_position(self, dialog_id: UUID) -> int:
         try:
@@ -519,9 +494,11 @@ class CassandraMessages:
             raise StorageUnavailableError("Message storage unavailable") from error
 
     async def get_message_by_id(
-        self, dialog_id: UUID, message_id: UUID
+        self, dialog_id: UUID, message_id: UUID, *, at_revision: int | None = None
     ) -> Message | None:
-        return await self.views.get_message(dialog_id, message_id)
+        return await self.views.get_message(
+            dialog_id, message_id, at_revision=at_revision
+        )
 
     @storage_boundary
     async def repair_pending(self, *, limit: int = 32) -> int:
@@ -536,6 +513,10 @@ class CassandraMessages:
             _, separator, revision = task.row_key.partition("@")
             try:
                 await self._accept(reserved, int(revision) if separator else None)
+            except NotGroupMemberError:
+                # Legacy tasks can lack a revision suffix. Revoked membership
+                # fences acceptance while the original send key stays reserved.
+                await self.work.remove(task.row_key.removeprefix("task:"), task.payload)
             except GroupReadConflictError:
                 # Foreground commands retry on the new membership snapshot.
                 # A worker can resume only if that membership still permits sending.
@@ -548,24 +529,15 @@ class CassandraMessages:
             repaired += 1
         return repaired
 
-    async def _pending_messages(self, dialog_id: UUID) -> list[Message]:
-        pending = await self.session.execute(
-            serial_read(
-                "SELECT result FROM canonical_rows WHERE dialog_id=%s AND row_key >= 'send:' AND row_key < 'send;' LIMIT %s",
-                partition=dialog_id,
-            ),
-            (dialog_id, WORK_CAPACITY),
-        )
-        return [
-            SendAcceptance.model_validate_json(
-                _Result.model_validate(row, from_attributes=True).result
-            ).message
-            for row in pending.current_rows
-        ]
-
     @storage_boundary
     async def history(
-        self, dialog_id: UUID, *, after: int, through: int | None, limit: int
+        self,
+        dialog_id: UUID,
+        *,
+        after: int,
+        through: int | None,
+        limit: int,
+        at_revision: int | None = None,
     ) -> tuple[tuple[Message, ...], int]:
         for _ in range(MAX_ATTEMPTS):
             page = await self.session.execute(
@@ -579,6 +551,8 @@ class CassandraMessages:
             if page.one() is None:
                 raise StorageUnavailableError("Canonical dialog is missing")
             head = _HistoryHead.model_validate(page.one(), from_attributes=True)
+            if at_revision is not None and head.revision != at_revision:
+                raise GroupReadConflictError("Dialog revision changed")
             ceiling = (
                 head.last_position
                 if through is None
@@ -588,12 +562,10 @@ class CassandraMessages:
                 dialog_id, after=after, through=ceiling, limit=limit
             )
             overlay = (
-                await self._pending_messages(dialog_id) if head.pending_count else []
+                await pending_messages(self.session, dialog_id)
+                if head.pending_count
+                else {}
             )
-            if head.pending_count:
-                overlay.extend(
-                    (await pending_message_changes(self.session, dialog_id)).values()
-                )
             final = await self.session.execute(
                 serial_read(
                     "SELECT revision FROM canonical_rows WHERE dialog_id=%s AND row_key='state'",
@@ -606,9 +578,11 @@ class CassandraMessages:
                 _Revision.model_validate(final.one(), from_attributes=True).revision
                 != head.revision
             ):
+                if at_revision is not None:
+                    raise GroupReadConflictError("Dialog revision changed")
                 continue
             by_position: dict[int, Message] = {}
-            for item in (*items, *overlay):
+            for item in (*items, *overlay.values()):
                 position = item.position.value
                 if after < position <= ceiling and (
                     position not in by_position
@@ -641,8 +615,9 @@ class CassandraGroupSends:
         self, expected: GroupSnapshot, mutation: Message | None, *, command_id: UUID
     ) -> bool:
         if mutation is None:
-            current = await self.get_by_id(expected.dialog.id)
-            return current is not None and current.revision == expected.revision
+            return await self.messages.views.groups.confirm_revision(
+                expected.dialog.id, expected.revision
+            )
         try:
             stored = await self.messages.save_message(
                 mutation,
