@@ -8,9 +8,11 @@ infrastructure. Application command handlers cover direct/saved/group creation,
 group management, message acceptance, text editing and receipt ACKs. Group
 creation and editing now use immutable command acceptance for retry recovery.
 A bounded private Identity lookup adapter is implemented and tested against
-real Identity/Profile. Direct/Saved text sends, HTTP history/list/sync and JWT
-authentication are connected to real Cassandra. Group sends, media, edit/delete,
-receipts and Kafka/WebSocket delivery remain follow-up slices.
+real Identity/Profile. Direct, Saved and Group text sends, HTTP history/list/sync and JWT
+authentication are connected to real Cassandra. Direct and Group ACKs advance
+delivery and read checkpoints. Covered authors get durable outbox events and
+opt-in sync entries. Message readers and status-enriched history are available
+over HTTP.
 
 ## Domain design
 
@@ -29,10 +31,11 @@ dialogue protocols. Groups support up to 1000 members, full history for current
 members, membership changes, ownership transfer, renaming, and avatar references.
 Attachments and avatars use ObjectId values serialized as UUIDs; S3 keys and
 expiring download URLs are not part of the domain state.
-The author can edit message text through `Message.edit_text`. Real edits advance
-the message version and edit time; equivalent normalized text leaves both unchanged.
-`is_edited` and `edited_at` expose edit metadata for a future application DTO.
-These properties do not add fields to the existing public messaging schemas.
+The author can edit the text. Each real edit advances the message version and
+edit time. A normalized no-op preserves both. The author or current group owner
+can delete for everyone. The tombstone advances the version, preserves the
+message ID and position, and clears its public content. The edit time still
+describes the latest text edit.
 The domain does not verify attachment ownership or readiness; an application
 scenario must validate object IDs with Object Storage before acceptance.
 Attachment size, media type, checksum, and S3 object keys belong to Object Storage.
@@ -68,7 +71,8 @@ The dependency direction is `entrypoints -> application -> domain` and `infrastr
 - `app.entrypoints.messaging` - empty future messaging transport boundary
 
 The business role exposes `/api/v1/dialogues/direct`, `/saved`, `/`, `/sync`,
-`/{dialogId}`, `/{dialogId}/messages` and message point reads. Actor IDs come
+`/{dialogId}`, `/{dialogId}/messages`, message point reads and readers, and
+`/{dialogId}/receipts`. Actor IDs come
 only from verified Identity JWTs. Create returns 201/200; text send returns 200
 after required storage effects. HTTP schemas are published by `/openapi.json`.
 The parent `docs/contracts/messages-http-v1.md` describes pagination and errors.
@@ -111,14 +115,18 @@ All runtime and migration CQL uses the async driver API. Native connect/shutdown
 are isolated in the approved lifecycle executor; migrations run as a separate CLI.
 The adapters implement Direct/Saved creation, text acceptance/recovery,
 history/point/card/sync projections and durable event envelopes with fenced
-outbox claims. Group creation/membership is implemented separately; group sends,
-receipt/edit/delete adapters and Kafka delivery remain open.
+outbox claims. Groups use the same send key and position journal. Membership,
+rename and ownership share the group revision. A cold worker resumes card, sync
+and outbox fan-out for sends, edits, deletes and receipts. Kafka publication
+is planned for M4.
 
 Business configuration:
 
 - `MESSAGING_ENABLED=true`, `MESSAGING_CASSANDRA_CONFIG=cqltrack.yml`;
 - `CQLTRACK_CONTACT_POINTS`, `CQLTRACK_PORT`, `CQLTRACK_KEYSPACE` and existing
   cql-track connection settings;
+- `MESSAGING_PROFILE_URL` for viewer-scoped batch profile reads;
+- `MESSAGING_MESSAGE_DELETE_ENABLED` (default false) enables new deletes;
 - `MESSAGING_IDENTITY_URL`, `MESSAGING_IDENTITY_SERVICE_TOKEN`;
 - `JWT_PUBLIC_KEYS` (JSON key ID to PEM path), `JWT_ISSUER`, `JWT_AUDIENCE`;
 - `MESSAGING_CURSOR_KEY_FILE`: at least 32 persistent random bytes;
@@ -135,7 +143,10 @@ History and user journal buckets hold at most 256 rows. Canonical working sets
 hold at most 256 sends; recovery/outbox discovery has 16 shards capped at 256
 tasks each. Full queues return 503 and retain accepted work. User journal heads
 hold at most 256 pending changes and 1 MiB. Dialog lists use stable creation
-order; activity updates are guarded by message position. Lifetime cleanup,
+order. V005 stores the last card ordinal and indexes gaps between occupied
+buckets. The V006 archive holds immutable group and message change results after
+projection. Position guards protect dialog activity and version guards protect
+message content. Lifetime cleanup,
 sync retention, publisher retry policy and capacity metrics remain open.
 
 Connection flow, consistency, unknown outcomes, paging, migration commands and
