@@ -8,7 +8,6 @@ from cassandra.cluster import Session
 
 from app.application.dto.groups import GroupDialogDTO
 from app.application.dto.messages import (
-    MessageDTO,
     MessageSnapshotDTO,
     message_snapshot,
 )
@@ -17,6 +16,11 @@ from app.application.exceptions.dependencies import StorageUnavailableError
 from app.application.exceptions.groups import GroupReadConflictError
 from app.application.ports.persistence.models import GroupSnapshot
 from app.application.ports.projections.dialogues import GroupDepartureEvent
+from app.application.ports.reading import MAX_PAGE_SIZE
+from app.application.queries.dialogues.get_sync_events.handler import (
+    GetSyncEventsHandler,
+)
+from app.application.queries.dialogues.get_sync_events.query import GetSyncEventsQuery
 from app.domain.aggregates.direct_dialog import DirectDialog
 from app.domain.aggregates.group_dialog import GroupDialog
 from app.domain.aggregates.message import Message
@@ -37,7 +41,6 @@ from app.infrastructure.persistence.cassandra.limits import (
     BUCKET_SIZE,
     GROUP_READ_CONCURRENCY,
     MAX_ATTEMPTS,
-    MAX_PAGE_SIZE,
 )
 from app.infrastructure.persistence.cassandra.projections.journal import (
     Dialog,
@@ -48,8 +51,8 @@ from app.infrastructure.persistence.cassandra.projections.journal import (
 from app.infrastructure.persistence.cassandra.recovery.groups import (
     RecoverableGroupCommands,
 )
-from app.infrastructure.persistence.cassandra.repositories.message_changes import (
-    pending_message_changes,
+from app.infrastructure.persistence.cassandra.repositories.message_acceptance import (
+    pending_messages,
 )
 
 
@@ -252,10 +255,10 @@ class CassandraMessageViews:
             ):
                 raise GroupReadConflictError("Dialog revision changed")
             if head is None:
-                return None, False
+                return await self._lookup(dialog_id, message_id), False
             projected = await self._lookup(dialog_id, message_id)
             pending = (
-                (await pending_message_changes(self.session, dialog_id)).get(message_id)
+                (await pending_messages(self.session, dialog_id)).get(message_id)
                 if head.pending_count
                 else None
             )
@@ -292,7 +295,7 @@ class CassandraMessageViews:
         )
         return await self._visible_card(user_id, card, snapshot)
 
-    async def _group_snapshots(
+    async def group_snapshots(
         self, ids: list[UUID]
     ) -> dict[UUID, GroupSnapshot | None]:
         snapshots = {}
@@ -308,7 +311,9 @@ class CassandraMessageViews:
     ) -> DialogSummary | None:
         if card.kind != "GROUP":
             return await self._current_preview(card)
-        if snapshot and user_id in snapshot.dialog:
+        for _ in range(MAX_ATTEMPTS):
+            if snapshot is None or user_id not in snapshot.dialog:
+                return None
             last_message = card.last_message
             if snapshot.last_position > card.last_position:
                 latest = await self.history(
@@ -319,6 +324,12 @@ class CassandraMessageViews:
                 )
                 if latest:
                     last_message = message_snapshot(latest[0])
+                else:
+                    pending = await pending_messages(self.session, card.id)
+                    for message in pending.values():
+                        if message.position.value == snapshot.last_position:
+                            last_message = message_snapshot(message)
+                            break
             group = GroupDialogDTO.from_domain(snapshot.dialog)
             refreshed = await self._current_preview(
                 DialogSummary(
@@ -334,12 +345,10 @@ class CassandraMessageViews:
                 )
             )
             current = await self.groups.get_by_id(card.id)
-            if current is not None and user_id in current.dialog:
-                group = GroupDialogDTO.from_domain(current.dialog)
-                return refreshed.model_copy(
-                    update={"group": group, "participant_ids": group.members}
-                )
-        return None
+            if current is not None and current.revision == snapshot.revision:
+                return refreshed
+            snapshot = current
+        raise StorageUnavailableError("Group card revision kept changing")
 
     async def _current_preview(self, card: DialogSummary) -> DialogSummary:
         if card.last_message is None:
@@ -347,7 +356,7 @@ class CassandraMessageViews:
         current = await self.get_message(card.id, card.last_message.id)
         if current is None:
             raise StorageUnavailableError("Dialog preview is missing")
-        if current.version <= card.last_message.version:
+        if not current.is_deleted and current.version <= card.last_message.version:
             return card
         return card.model_copy(update={"last_message": message_snapshot(current)})
 
@@ -377,7 +386,6 @@ class CassandraMessageViews:
             position = end + 1
         return tuple(items)
 
-    @storage_boundary
     async def sync(
         self,
         user_id: UUID,
@@ -386,6 +394,25 @@ class CassandraMessageViews:
         through: int | None,
         limit: int,
         include_groups: bool = False,
+    ) -> SyncBatch:
+        return await GetSyncEventsHandler(self)(
+            GetSyncEventsQuery(
+                actor_id=user_id,
+                after=after,
+                through=through,
+                limit=limit,
+                include_groups=include_groups,
+            )
+        )
+
+    @storage_boundary
+    async def sync_entries(
+        self,
+        user_id: UUID,
+        *,
+        after: int,
+        through: int | None,
+        limit: int,
     ) -> SyncBatch:
         published, _ = await self.journal.bounds(user_id)
         ceiling = published if through is None else min(through, published)
@@ -410,48 +437,26 @@ class CassandraMessageViews:
             )
             position = end + 1
         scanned = items[-1].sequence if items else after
-        groups = (
-            await self._group_snapshots(
-                [
-                    item.dialog_id
-                    for item in items
-                    if item.group_scoped or item.type.startswith("group.")
-                ]
-            )
-            if include_groups
-            else {}
-        )
-        visible = []
-        for item in items:
-            if item.group_scoped or item.type.startswith("group."):
-                if not include_groups:
-                    continue
-                snapshot = groups[item.dialog_id]
-                is_member = snapshot is not None and user_id in snapshot.dialog
-                if item.type in GroupDepartureEvent and is_member:
-                    continue
-                if item.type not in GroupDepartureEvent and not is_member:
-                    continue
-            visible.append(item)
-        return SyncBatch(
-            items=await self._refresh_sync_messages(user_id, visible),
-            through=ceiling,
-            scanned_through=scanned,
-        )
+        return SyncBatch(items=tuple(items), through=ceiling, scanned_through=scanned)
 
-    async def _refresh_sync_messages(
-        self, user_id: UUID, items: list[SyncEntry]
+    @storage_boundary
+    async def refresh_sync_messages(
+        self, items: tuple[SyncEntry, ...], group_revisions: dict[UUID, int]
     ) -> tuple[SyncEntry, ...]:
         keys = dict.fromkeys(
             (item.dialog_id, item.message.id)
             for item in items
-            if isinstance(item.message, MessageDTO)
+            if item.message is not None
         )
         replacements: dict[tuple[UUID, UUID], MessageSnapshotDTO] = {}
         for batch in batched(keys, GROUP_READ_CONCURRENCY, strict=False):
             current = await asyncio.gather(
                 *(
-                    self._read_current_message(dialog_id, message_id)
+                    self._read_current_message(
+                        dialog_id,
+                        message_id,
+                        at_revision=group_revisions.get(dialog_id),
+                    )
                     for dialog_id, message_id in batch
                 )
             )
@@ -460,15 +465,8 @@ class CassandraMessageViews:
                     raise StorageUnavailableError("Sync message is missing")
                 if pending or message.is_deleted:
                     replacements[key] = message_snapshot(message)
-        groups = await self._group_snapshots(
-            [item.dialog_id for item in items if item.group_scoped and item.message]
-        )
         visible = []
         for item in items:
-            if item.group_scoped and item.message:
-                snapshot = groups[item.dialog_id]
-                if snapshot is None or user_id not in snapshot.dialog:
-                    continue
             if item.message:
                 replacement = replacements.get((item.dialog_id, item.message.id))
                 if (
@@ -530,7 +528,7 @@ class CassandraMessageViews:
                 last_scanned = ceiling
                 break
         groups = (
-            await self._group_snapshots(
+            await self.group_snapshots(
                 [card.id for card in items if card.kind == "GROUP"]
             )
             if include_groups

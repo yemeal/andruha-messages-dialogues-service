@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from uuid import UUID
 
@@ -44,6 +44,7 @@ class GroupCreationIntent:
 class GroupCreationAcceptance:
     intent: GroupCreationIntent
     result: GroupDialogDTO
+    recovery_key: str | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)

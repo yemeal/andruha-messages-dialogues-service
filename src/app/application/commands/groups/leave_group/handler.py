@@ -3,7 +3,6 @@ from datetime import datetime
 
 from app.application.commands.groups.leave_group.command import LeaveGroupCommand
 from app.application.commands.groups.limits import MAX_GROUP_COMMAND_ATTEMPTS
-from app.application.dto.groups import GroupDialogDTO
 from app.application.exceptions.groups import (
     ConcurrentModificationError,
     DialogNotFoundError,
@@ -40,8 +39,8 @@ class LeaveGroupHandler:
         self._clock = clock
         self._max_attempts = max_attempts
 
-    async def __call__(self, command: LeaveGroupCommand) -> GroupDialogDTO:
-        result = await self._accept(command)
+    async def __call__(self, command: LeaveGroupCommand) -> None:
+        await self._accept(command)
         if self._notifications is not None:
             await self._notifications.ensure_removal_notice(
                 command.actor_id,
@@ -49,9 +48,8 @@ class LeaveGroupHandler:
                 command.command_id,
                 GroupDepartureEvent.LEFT,
             )
-        return result
 
-    async def _accept(self, command: LeaveGroupCommand) -> GroupDialogDTO:
+    async def _accept(self, command: LeaveGroupCommand) -> None:
         intent = GroupMembershipIntent(
             dialog_id=command.dialog_id,
             actor_id=command.actor_id,
@@ -70,7 +68,7 @@ class LeaveGroupHandler:
                 continue
             # A former member can still confirm their own accepted leave.
             if accepted is not None and accepted.intent == intent:
-                return accepted.result
+                return
             snapshot.dialog.require_can_read(command.actor_id)
             if accepted is not None:
                 raise GroupMembershipConflictError()
@@ -81,6 +79,6 @@ class LeaveGroupHandler:
             if await self._groups.try_commit_membership(
                 snapshot, group, command_id=command.command_id, intent=intent
             ):
-                return GroupDialogDTO.from_domain(group)
+                return
 
         raise ConcurrentModificationError("Group membership revision kept changing")

@@ -12,7 +12,7 @@
 | `dialogues/create_saved` | `CreateSavedDialogCommand` / `CreateSavedDialogHandler` | `CreateSavedDialogResult` |
 | `groups/add_member` | `AddGroupMemberCommand` / `AddGroupMemberHandler` | `GroupDialogDTO` |
 | `groups/remove_member` | `RemoveGroupMemberCommand` / `RemoveGroupMemberHandler` | `GroupDialogDTO` |
-| `groups/leave_group` | `LeaveGroupCommand` / `LeaveGroupHandler` | `GroupDialogDTO` |
+| `groups/leave_group` | `LeaveGroupCommand` / `LeaveGroupHandler` | `None` |
 | `groups/send_message` | `SendGroupMessageCommand` / `SendGroupMessageHandler` | `SendGroupMessageResult` |
 | `groups/advance_receipt` | `AdvanceGroupReceiptCommand` / `AdvanceGroupReceiptHandler` | `AdvanceGroupReceiptResult` |
 

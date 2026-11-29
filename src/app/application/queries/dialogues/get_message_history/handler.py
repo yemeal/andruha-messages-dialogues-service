@@ -1,5 +1,7 @@
+from app.application.commands.groups.limits import MAX_GROUP_COMMAND_ATTEMPTS
 from app.application.dto.messages import message_snapshot
-from app.application.ports.persistence.repositories.dialog_lookup import DialogKind
+from app.application.exceptions.dependencies import StorageUnavailableError
+from app.application.exceptions.groups import GroupReadConflictError
 from app.application.ports.reading import MessageReadsProtocol
 from app.application.queries.dialogues.get_dialog_kind.handler import (
     GetDialogKindHandler,
@@ -22,12 +24,19 @@ class GetMessageHistoryHandler:
 
     async def __call__(self, query: GetMessageHistoryQuery) -> GetMessageHistoryResult:
         access = GetDialogKindQuery(actor_id=query.actor_id, dialog_id=query.dialog_id)
-        kind = await self._get_dialog_kind(access)
-        items, upper = await self._messages.history(
-            query.dialog_id, after=query.after, through=query.through, limit=query.limit
-        )
-        if kind is DialogKind.GROUP:
-            await self._get_dialog_kind(access)
-        return GetMessageHistoryResult(
-            items=tuple(message_snapshot(item) for item in items), through=upper
-        )
+        for _ in range(MAX_GROUP_COMMAND_ATTEMPTS):
+            _, revision = await self._get_dialog_kind.resolve(access)
+            try:
+                items, upper = await self._messages.history(
+                    query.dialog_id,
+                    after=query.after,
+                    through=query.through,
+                    limit=query.limit,
+                    at_revision=revision,
+                )
+            except GroupReadConflictError:
+                continue
+            return GetMessageHistoryResult(
+                items=tuple(message_snapshot(item) for item in items), through=upper
+            )
+        raise StorageUnavailableError("Dialog history revision kept changing")

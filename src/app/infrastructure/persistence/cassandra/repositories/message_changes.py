@@ -1,7 +1,6 @@
 """Versioned message changes in the same Cassandra journal as group commands."""
 
 import asyncio
-from itertools import batched
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -11,7 +10,6 @@ from app.application.dto.messages import EditGroupMessageTextResult, MessageTomb
 from app.application.events.factory import EventFactory, message_event_for_recipient
 from app.application.exceptions.dependencies import StorageUnavailableError
 from app.application.exceptions.groups import MessageEditConflictError
-from app.application.ports.dto.outbox import OutboxMessage
 from app.application.ports.persistence.models import (
     DeleteMessageAcceptance,
     DeleteMessageIntent,
@@ -25,42 +23,27 @@ from app.domain.aggregates.message import Message
 from app.infrastructure.persistence.cassandra.driver.records import storage_boundary
 from app.infrastructure.persistence.cassandra.driver.statements import (
     conditional_write,
-    serial_read,
 )
 from app.infrastructure.persistence.cassandra.limits import (
-    GROUP_READ_CONCURRENCY,
     MAX_ATTEMPTS,
-    WORK_CAPACITY,
 )
 from app.infrastructure.persistence.cassandra.recovery.outbox import CassandraOutbox
 from app.infrastructure.persistence.cassandra.recovery.work import CassandraWork
+from app.infrastructure.persistence.cassandra.repositories.message_acceptance import (
+    CHANGE_KINDS,
+    DELETE_KIND,
+    EDIT_KIND,
+    MessageChange,
+)
 
 if TYPE_CHECKING:
-    from app.infrastructure.persistence.cassandra.driver.async_session import (
-        AsyncCassandraSession,
-    )
     from app.infrastructure.persistence.cassandra.projections.views import (
         CassandraMessageViews,
     )
 
 
 EDIT_INTENT = TypeAdapter(MessageEditIntent)
-EDIT_KIND = "message_edit"
 DELETE_INTENT = TypeAdapter(DeleteMessageIntent)
-DELETE_KIND = "message_delete"
-CHANGE_KINDS = (EDIT_KIND, DELETE_KIND)
-
-
-class _MessageChange(BaseModel):
-    result: EditGroupMessageTextResult | MessageTombstoneDTO
-    candidate: Message | None
-    recipients: tuple[UUID, ...]
-    event: OutboxMessage | None
-
-
-class _ChangeRow(BaseModel):
-    command_kind: str
-    result: str
 
 
 class _ChangeWork(BaseModel):
@@ -71,31 +54,6 @@ class _ChangeWork(BaseModel):
     @property
     def key(self) -> str:
         return f"{self.dialog_id}:{self.command_id}@{self.revision}"
-
-
-async def pending_message_changes(
-    session: AsyncCassandraSession, dialog_id: UUID
-) -> dict[UUID, Message]:
-    page = await session.execute(
-        serial_read(
-            "SELECT command_kind, result FROM canonical_rows WHERE dialog_id=%s "
-            "AND row_key >= 'command:' AND row_key < 'command;' LIMIT %s",
-            partition=dialog_id,
-        ),
-        (dialog_id, WORK_CAPACITY),
-    )
-    pending: dict[UUID, Message] = {}
-    for row in page.current_rows:
-        record = _ChangeRow.model_validate(row, from_attributes=True)
-        if record.command_kind not in CHANGE_KINDS:
-            continue
-        message = _MessageChange.model_validate_json(record.result).candidate
-        if message is None:
-            continue
-        known = pending.get(message.id)
-        if known is None or known.version < message.version:
-            pending[message.id] = message
-    return pending
 
 
 class CassandraMessageChanges:
@@ -128,7 +86,7 @@ class CassandraMessageChanges:
             return None
         if accepted.command_kind != EDIT_KIND:
             raise MessageEditConflictError("Command kind conflicts")
-        result = _MessageChange.model_validate_json(accepted.result).result
+        result = MessageChange.model_validate_json(accepted.result).result
         if not isinstance(result, EditGroupMessageTextResult):
             raise StorageUnavailableError("Message edit result is invalid")
         return MessageEditAcceptance(
@@ -147,7 +105,7 @@ class CassandraMessageChanges:
             return None
         if accepted.command_kind != DELETE_KIND:
             raise MessageEditConflictError("Command kind conflicts")
-        result = _MessageChange.model_validate_json(accepted.result).result
+        result = MessageChange.model_validate_json(accepted.result).result
         if not isinstance(result, MessageTombstoneDTO):
             raise StorageUnavailableError("Message deletion result is invalid")
         return DeleteMessageAcceptance(
@@ -158,8 +116,9 @@ class CassandraMessageChanges:
     async def try_commit(
         self, expected: DialogSnapshot, mutation: None, *, command_id: UUID
     ) -> bool:
-        head = await self.journal.revision(expected.dialog.id)
-        return head is not None and head.revision == expected.revision
+        return await self.journal.confirm_revision(
+            expected.dialog.id, expected.revision
+        )
 
     @storage_boundary
     async def try_commit_edit(
@@ -220,7 +179,7 @@ class CassandraMessageChanges:
             recipients = dialog.as_tuple
         else:
             recipients = (dialog.user_id,)
-        record = _MessageChange(
+        record = MessageChange(
             result=result,
             candidate=candidate,
             recipients=recipients if candidate else (),
@@ -267,7 +226,7 @@ class CassandraMessageChanges:
                 break
             if record.command_kind not in CHANGE_KINDS:
                 break
-            change = _MessageChange.model_validate_json(record.result)
+            change = MessageChange.model_validate_json(record.result)
             await self._project(task, change)
             if await self.journal.archive_command(
                 dialog_id, head, "command:" + str(task.command_id), record
@@ -277,29 +236,30 @@ class CassandraMessageChanges:
             raise StorageUnavailableError("Message change retirement is busy")
         await self.work.remove(task.key, task.model_dump_json())
 
-    async def _project(self, task: _ChangeWork, change: _MessageChange) -> None:
-        message = change.candidate
-        if message is None:
+    async def _project(self, task: _ChangeWork, change: MessageChange) -> None:
+        if change.candidate is None:
             return
-        template = change.event
-        if template is None:
+        if change.event is None:
             raise StorageUnavailableError("Message change event is missing")
+        message = change.candidate
+        template = change.event
         await self.views.store_message_update(message)
         current = await self.get_by_id(task.dialog_id)
         if current is None:
             raise StorageUnavailableError("Message dialog is missing")
-        participants = (
-            user_id for user_id in change.recipients if user_id in current.dialog
-        )
-        for batch in batched(participants, GROUP_READ_CONCURRENCY, strict=False):
+        dialog = current.dialog
+
+        async def publish(batch: tuple[UUID, ...]) -> None:
             events = tuple(
-                message_event_for_recipient(template, user_id) for user_id in batch
+                message_event_for_recipient(template, user_id)
+                for user_id in batch
+                if user_id in dialog
             )
             await asyncio.gather(
                 *(
                     self.views.project_message(
                         UUID(event.key),
-                        current.dialog,
+                        dialog,
                         message,
                         event_id=event.id,
                         event_type=event.type,
@@ -308,6 +268,10 @@ class CassandraMessageChanges:
                 )
             )
             await self.outbox.save_messages(events)
+
+        await self.journal.publish_in_batches(
+            task.dialog_id, task.command_id, change.recipients, publish
+        )
 
     @storage_boundary
     async def repair_pending(self, limit: int) -> int:

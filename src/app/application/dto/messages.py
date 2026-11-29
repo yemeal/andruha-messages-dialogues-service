@@ -2,6 +2,8 @@ from datetime import datetime
 from typing import Literal, Self
 from uuid import UUID
 
+from pydantic import Field
+
 from app.application.dto.base import BaseDTO
 from app.domain.aggregates.message import Message
 
@@ -42,6 +44,7 @@ class MessageTombstoneDTO(BaseDTO):
     position: int
     version: int
     is_deleted: Literal[True] = True
+    legacy_message: MessageDTO | None = Field(default=None, exclude=True)
 
     @classmethod
     def from_domain(cls, message: Message) -> Self:
@@ -50,6 +53,9 @@ class MessageTombstoneDTO(BaseDTO):
             dialog_id=message.dialog_id,
             position=message.position.value,
             version=message.version,
+            legacy_message=MessageDTO.from_domain(message)
+            if message.is_deleted
+            else None,
         )
 
 

@@ -1,5 +1,7 @@
 """First real Cassandra slice: canonical group creation and membership CAS."""
 
+from collections.abc import Awaitable, Callable
+from itertools import batched
 from uuid import UUID
 
 from cassandra.cluster import Session
@@ -26,12 +28,14 @@ from app.application.ports.persistence.models import (
     GroupOwnershipIntent,
     GroupSnapshot,
 )
+from app.application.ports.persistence.repositories.dialog_lookup import DialogKind
 from app.domain.aggregates.direct_dialog import DirectDialog
 from app.domain.aggregates.group_dialog import GroupDialog
 from app.domain.aggregates.saved_dialog import SavedDialog
 from app.infrastructure.persistence.cassandra.driver.async_session import (
     AsyncCassandraSession,
 )
+from app.infrastructure.persistence.cassandra.driver.records import storage_boundary
 from app.infrastructure.persistence.cassandra.driver.statements import (
     DRIVER_ERRORS,
 )
@@ -40,6 +44,10 @@ from app.infrastructure.persistence.cassandra.driver.statements import (
 )
 from app.infrastructure.persistence.cassandra.driver.statements import (
     serial_read as _read,
+)
+from app.infrastructure.persistence.cassandra.limits import (
+    GROUP_READ_CONCURRENCY,
+    MAX_ATTEMPTS,
 )
 
 CREATION_INTENT = TypeAdapter(GroupCreationIntent)
@@ -60,6 +68,15 @@ class _GroupRevision(BaseModel):
     revision: int
     pending_count: int
     has_archived: bool | None
+
+
+class _DialogKindRow(BaseModel):
+    command_kind: DialogKind | None
+
+
+class _FanoutProgress(BaseModel):
+    revision: int
+    last_position: int | None
 
 
 class _RowKey(BaseModel):
@@ -102,7 +119,6 @@ class CassandraGroupCommands:
         *,
         timeout_seconds: float = 5,
         max_working_commands: int = MAX_WORKING_COMMANDS,
-        archive_when_full: bool = False,
     ) -> None:
         if max_working_commands < 1:
             raise ValueError("Canonical working-command limit must be positive")
@@ -113,7 +129,6 @@ class CassandraGroupCommands:
         )
         self._timeout = timeout_seconds
         self._max_working_commands = max_working_commands
-        self._archive_when_full = archive_when_full
 
     async def _head(self, dialog_id: UUID) -> _Head | None:
         result = await self._session.execute(
@@ -149,6 +164,36 @@ class CassandraGroupCommands:
             else None
         )
 
+    @storage_boundary
+    async def confirm_revision(self, dialog_id: UUID, revision: int) -> bool:
+        page = await self._session.execute(
+            _write(
+                "UPDATE canonical_rows SET revision=%s WHERE dialog_id=%s "
+                "AND row_key='state' IF revision=%s",
+                partition=dialog_id,
+            ),
+            (revision, dialog_id, revision),
+            timeout=self._timeout,
+        )
+        return page.was_applied
+
+    @storage_boundary
+    async def get_dialog_kind(self, dialog_id: UUID) -> DialogKind | None:
+        page = await self._session.execute(
+            _read(
+                "SELECT command_kind FROM canonical_rows WHERE dialog_id=%s "
+                "AND row_key='state'",
+                partition=dialog_id,
+            ),
+            (dialog_id,),
+            timeout=self._timeout,
+        )
+        row = page.one()
+        if row is None:
+            return None
+        kind = _DialogKindRow.model_validate(row, from_attributes=True).command_kind
+        return kind or DialogKind.GROUP
+
     async def revision(self, dialog_id: UUID) -> _GroupRevision | None:
         page = await self._session.execute(
             _read(
@@ -179,23 +224,6 @@ class CassandraGroupCommands:
             if row is not None
             else None
         )
-
-    async def _archive_one(self, dialog_id: UUID, head: _GroupRevision) -> None:
-        page = await self._session.execute(
-            _read(
-                "SELECT row_key, revision, command_kind, intent, result FROM canonical_rows "
-                "WHERE dialog_id=%s AND row_key >= 'command:' AND row_key < 'command;' LIMIT %s",
-                partition=dialog_id,
-            ),
-            (dialog_id, self._max_working_commands),
-            timeout=self._timeout,
-        )
-        for row in page.current_rows:
-            record = _Acceptance.model_validate(row, from_attributes=True)
-            if record.command_kind in ("membership", "metadata", "ownership"):
-                key = _RowKey.model_validate(row, from_attributes=True).row_key
-                await self.archive_command(dialog_id, head, key, record)
-                return
 
     async def archive_command(
         self, dialog_id: UUID, head: _GroupRevision, key: str, record: _Acceptance
@@ -242,6 +270,61 @@ class CassandraGroupCommands:
         )
 
         return retired.was_applied
+
+    @storage_boundary
+    async def publish_in_batches(
+        self,
+        dialog_id: UUID,
+        command_id: UUID,
+        recipients: tuple[UUID, ...],
+        publish: Callable[[tuple[UUID, ...]], Awaitable[None]],
+        *,
+        tracked: bool = True,
+    ) -> None:
+        if not tracked:
+            # Old archives may still have projection work with no checkpoint row.
+            for batch in batched(recipients, GROUP_READ_CONCURRENCY, strict=False):
+                await publish(batch)
+            return
+        if not recipients:
+            return
+
+        row_key = "command:" + str(command_id)
+        for _ in range(MAX_ATTEMPTS):
+            page = await self._session.execute(
+                _read(
+                    "SELECT revision, last_position FROM canonical_rows "
+                    "WHERE dialog_id=%s AND row_key=%s",
+                    partition=dialog_id,
+                ),
+                (dialog_id, row_key),
+                timeout=self._timeout,
+            )
+            row = page.one()
+            if row is None:
+                return
+            progress = _FanoutProgress.model_validate(row, from_attributes=True)
+            offset = progress.last_position
+            for batch in batched(
+                recipients[offset or 0 :], GROUP_READ_CONCURRENCY, strict=False
+            ):
+                await publish(batch)
+                next_offset = (offset or 0) + len(batch)
+                saved = await self._session.execute(
+                    _write(
+                        "UPDATE canonical_rows SET last_position=%s "
+                        "WHERE dialog_id=%s AND row_key=%s IF revision=%s AND last_position=%s",
+                        partition=dialog_id,
+                    ),
+                    (next_offset, dialog_id, row_key, progress.revision, offset),
+                    timeout=self._timeout,
+                )
+                if not saved.was_applied:
+                    break
+                offset = next_offset
+            else:
+                return
+        raise StorageUnavailableError("Fan-out checkpoint is busy")
 
     async def get_dialog_snapshot(self, dialog_id: UUID) -> DialogSnapshot | None:
         try:
@@ -483,13 +566,8 @@ class CassandraGroupCommands:
         dialog_payload: str | None = None,
     ) -> bool:
         async def commit() -> bool:
-            head = await self.revision(dialog_id)
-            if head is None or head.revision != revision:
-                return False
-            if head.pending_count >= self._max_working_commands:
-                if not self._archive_when_full or dialog_payload is None:
-                    raise StorageUnavailableError("Canonical recovery backlog is full")
-                await self._archive_one(dialog_id, head)
+            head = await self._admission_head(dialog_id, revision)
+            if head is None:
                 return False
             if (
                 head.has_archived
@@ -546,3 +624,13 @@ class CassandraGroupCommands:
                 and accepted.intent == intent_json
                 and accepted.result == result_json
             )
+
+    async def _admission_head(
+        self, dialog_id: UUID, revision: int
+    ) -> _GroupRevision | None:
+        head = await self.revision(dialog_id)
+        if head is None or head.revision != revision:
+            return None
+        if head.pending_count >= self._max_working_commands:
+            raise StorageUnavailableError("Canonical recovery backlog is full")
+        return head

@@ -23,12 +23,6 @@ from app.application.commands.dialogues.create_direct.command import (
 from app.application.commands.dialogues.create_saved.command import (
     CreateSavedDialogCommand,
 )
-from app.application.commands.dialogues.send_direct_message.command import (
-    SendDirectMessageCommand,
-)
-from app.application.commands.dialogues.send_saved_message.command import (
-    SendSavedMessageCommand,
-)
 from app.application.commands.groups.add_member.command import AddGroupMemberCommand
 from app.application.commands.groups.create_group.command import (
     CreateGroupDialogCommand,
@@ -39,12 +33,14 @@ from app.application.commands.groups.remove_member.command import (
     RemoveGroupMemberCommand,
 )
 from app.application.commands.groups.rename import RenameGroupDialogCommand
-from app.application.commands.groups.send_message.command import SendGroupMessageCommand
 from app.application.commands.groups.transfer_ownership import (
     TransferGroupOwnershipCommand,
 )
 from app.application.commands.messaging.delete_message.command import (
     DeleteMessageCommand,
+)
+from app.application.commands.messaging.send_message_facade import (
+    SendMessageFacadeCommand,
 )
 from app.application.dto.groups import GroupDialogDTO
 from app.application.dto.messages import (
@@ -53,9 +49,9 @@ from app.application.dto.messages import (
     MessageTombstoneDTO,
 )
 from app.application.dto.reading import DialogSummary
-from app.application.ports.persistence.repositories.dialog_lookup import DialogKind
+from app.application.exceptions.dependencies import StorageUnavailableError
+from app.application.ports.reading import MAX_PAGE_SIZE
 from app.application.queries.dialogues.get_dialog_by_id.query import GetDialogByIdQuery
-from app.application.queries.dialogues.get_dialog_kind.query import GetDialogKindQuery
 from app.application.queries.dialogues.get_dialog_list.query import GetDialogListQuery
 from app.application.queries.dialogues.get_message_by_id.query import (
     GetMessageByIdQuery,
@@ -71,7 +67,6 @@ from app.domain.limits import (
     MAX_MESSAGE_TEXT_LENGTH,
 )
 from app.infrastructure.bootstrap.messaging import MessagingRuntime
-from app.infrastructure.persistence.cassandra.limits import MAX_PAGE_SIZE
 from app.infrastructure.security.access_tokens import InvalidAccessTokenError
 
 router = APIRouter(prefix="/api/v1/dialogues", tags=["dialogues"])
@@ -187,11 +182,18 @@ class TombstoneResponse(HTTPModel):
 
 
 type MessageSnapshotResponse = MessageResponse | TombstoneResponse
+MessageView = Annotated[Literal["v1", "tombstones-v1"], Query(alias="messageView")]
 
 
-def message_response(message: MessageSnapshotDTO) -> MessageSnapshotResponse:
+def message_response(
+    message: MessageSnapshotDTO, view: MessageView
+) -> MessageSnapshotResponse:
     if isinstance(message, MessageTombstoneDTO):
-        return TombstoneResponse.from_dto(message)
+        if view == "tombstones-v1":
+            return TombstoneResponse.from_dto(message)
+        if message.legacy_message is None:
+            raise StorageUnavailableError("Deleted message metadata is unavailable")
+        return MessageResponse.from_dto(message.legacy_message)
     return MessageResponse.from_dto(message)
 
 
@@ -204,14 +206,14 @@ class DialogResponse(HTTPModel):
     last_message: MessageSnapshotResponse | None = Field(default=None)
 
     @classmethod
-    def from_dto(cls, dialog: DialogSummary) -> Self:
+    def from_dto(cls, dialog: DialogSummary, message_view: MessageView = "v1") -> Self:
         return cls(
             dialog_id=dialog.id,
             kind=dialog.kind,
             participant_ids=dialog.participant_ids,
             created_at=dialog.created_at,
             last_position=dialog.last_position,
-            last_message=message_response(dialog.last_message)
+            last_message=message_response(dialog.last_message, message_view)
             if dialog.last_message
             else None,
         )
@@ -418,7 +420,11 @@ async def current_group(
 
 @router.post("/direct", response_model=CreatedResponse)
 async def create_direct(
-    body: CreateDirectRequest, actor: Actor, runtime: Runtime, response: Response
+    body: CreateDirectRequest,
+    actor: Actor,
+    runtime: Runtime,
+    response: Response,
+    message_view: MessageView = "v1",
 ) -> CreatedResponse:
     result = await runtime.create_direct(
         CreateDirectDialogCommand(actor_id=actor, peer_id=body.peer_id)
@@ -428,13 +434,13 @@ async def create_direct(
         GetDialogByIdQuery(actor_id=actor, dialog_id=result.dialog.id)
     )
     return CreatedResponse(
-        dialog=DialogResponse.from_dto(dialog), created=result.created
+        dialog=DialogResponse.from_dto(dialog, message_view), created=result.created
     )
 
 
 @router.post("/saved", response_model=CreatedResponse)
 async def create_saved(
-    actor: Actor, runtime: Runtime, response: Response
+    actor: Actor, runtime: Runtime, response: Response, message_view: MessageView = "v1"
 ) -> CreatedResponse:
     result = await runtime.create_saved(CreateSavedDialogCommand(actor_id=actor))
     response.status_code = 201 if result.created else 200
@@ -442,7 +448,7 @@ async def create_saved(
         GetDialogByIdQuery(actor_id=actor, dialog_id=result.dialog.id)
     )
     return CreatedResponse(
-        dialog=DialogResponse.from_dto(dialog), created=result.created
+        dialog=DialogResponse.from_dto(dialog, message_view), created=result.created
     )
 
 
@@ -454,6 +460,7 @@ async def sync(
     cursor: Cursor = None,
     limit: Limit = 50,
     view: View = "v1",
+    message_view: MessageView = "v1",
 ) -> SyncResponse:
     response.headers["Cache-Control"] = "no-store"
     scope = "sync:sequence:asc" if view == "v1" else "sync:sequence:asc:groups-v1"
@@ -476,7 +483,9 @@ async def sync(
                 event_id=item.event_id,
                 type=item.type,
                 dialog_id=item.dialog_id,
-                message=message_response(item.message) if item.message else None,
+                message=message_response(item.message, message_view)
+                if item.message
+                else None,
             )
             for item in batch.items
         ),
@@ -498,6 +507,7 @@ async def dialogs(
     cursor: Cursor = None,
     limit: Limit = 50,
     view: View = "v1",
+    message_view: MessageView = "v1",
 ) -> DialogsResponse:
     response.headers["Cache-Control"] = "private, no-store"
     scope = "dialogs:created:asc" if view == "v1" else "dialogs:created:asc:groups-v1"
@@ -514,7 +524,7 @@ async def dialogs(
     more = batch.through < batch.upper
     items: list[GroupCardResponse | DialogResponse] = []
     for item in batch.items:
-        card = DialogResponse.from_dto(item)
+        card = DialogResponse.from_dto(item, message_view)
         if item.group is not None:
             items.append(
                 GroupCardResponse(
@@ -541,28 +551,23 @@ async def dialog(
     response: Response,
     authorization: Annotated[str | None, Header()] = None,
     view: View = "v1",
+    message_view: MessageView = "v1",
 ) -> DialogResponse:
     response.headers["Cache-Control"] = "private, no-store"
-    value = await runtime.get_dialog_by_id(
-        GetDialogByIdQuery(actor_id=actor, dialog_id=dialog_id)
+    detail = await runtime.get_dialog_by_id.detail(
+        GetDialogByIdQuery(actor_id=actor, dialog_id=dialog_id),
+        viewer_credential=authorization if view == "groups-v1" else None,
     )
-    card = DialogResponse.from_dto(value)
+    value = detail.dialog
+    card = DialogResponse.from_dto(value, message_view)
     if view == "groups-v1" and value.group is not None:
         group = GroupResponse.from_dto(value.group)
-        profiles = (
-            await runtime.profiles.read(group.participant_ids, authorization)
-            if runtime.profiles and authorization
-            else ()
-        )
-        # Profile IO may overlap a removal. Resolve access again before returning.
-        if runtime.profiles and authorization:
-            group = await current_group(runtime, actor, dialog_id)
         return GroupDetailResponse(
-            **(card.model_dump() | {"participant_ids": group.participant_ids}),
+            **card.model_dump(),
             group=group,
             profiles=tuple(
                 MemberProfileResponse.model_validate(profile, from_attributes=True)
-                for profile in profiles
+                for profile in detail.profiles
                 if profile.user_id in group.participant_ids
             ),
         )
@@ -576,39 +581,18 @@ async def send(
     actor: Actor,
     runtime: Runtime,
     response: Response,
+    message_view: MessageView = "v1",
 ) -> SentResponse:
     response.headers["Cache-Control"] = "private, no-store"
-    kind = await runtime.get_dialog_kind(
-        GetDialogKindQuery(actor_id=actor, dialog_id=dialog_id)
+    result = await runtime.send_message(
+        SendMessageFacadeCommand(
+            dialog_id=dialog_id,
+            actor_id=actor,
+            client_message_id=body.client_message_id,
+            text=body.text,
+        )
     )
-    if kind is DialogKind.DIRECT:
-        result = await runtime.send_direct(
-            SendDirectMessageCommand(
-                dialog_id=dialog_id,
-                actor_id=actor,
-                client_message_id=body.client_message_id,
-                text=body.text,
-            )
-        )
-    elif kind is DialogKind.GROUP:
-        result = await runtime.send_group(
-            SendGroupMessageCommand(
-                dialog_id=dialog_id,
-                actor_id=actor,
-                client_message_id=body.client_message_id,
-                text=body.text,
-            )
-        )
-    else:
-        result = await runtime.send_saved(
-            SendSavedMessageCommand(
-                dialog_id=dialog_id,
-                actor_id=actor,
-                client_message_id=body.client_message_id,
-                text=body.text,
-            )
-        )
-    return SentResponse(message=message_response(result.message))
+    return SentResponse(message=message_response(result.message, message_view))
 
 
 @router.get("/{dialog_id}/messages", response_model=HistoryResponse)
@@ -619,6 +603,7 @@ async def history(
     response: Response,
     cursor: Cursor = None,
     limit: Limit = 50,
+    message_view: MessageView = "v1",
 ) -> HistoryResponse:
     response.headers["Cache-Control"] = "private, no-store"
     scope = f"history:{dialog_id}:position:asc"
@@ -634,7 +619,7 @@ async def history(
     )
     after = page.items[-1].position if page.items else (decoded.after if decoded else 0)
     return HistoryResponse(
-        items=tuple(message_response(item) for item in page.items),
+        items=tuple(message_response(item, message_view) for item in page.items),
         next_cursor=runtime.cursors.encode(
             actor, scope, after=after, through=page.through
         )
@@ -667,7 +652,7 @@ async def edit_message(
             expected_version=int(if_match[1:-1]),
         )
     )
-    return message_response(edited.message)
+    return message_response(edited.message, "tombstones-v1")
 
 
 @router.delete("/{dialog_id}/messages/{message_id}", response_model=TombstoneResponse)
@@ -700,6 +685,7 @@ async def message(
     actor: Actor,
     runtime: Runtime,
     response: Response,
+    message_view: MessageView = "v1",
 ) -> MessageSnapshotResponse:
     response.headers["Cache-Control"] = "private, no-store"
     return message_response(
@@ -707,5 +693,6 @@ async def message(
             GetMessageByIdQuery(
                 actor_id=actor, dialog_id=dialog_id, message_id=message_id
             )
-        )
+        ),
+        message_view,
     )
