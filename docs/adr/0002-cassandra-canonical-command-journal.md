@@ -21,8 +21,9 @@ Membership commits update state/revision and insert immutable command intent/res
 in one conditional batch. Existing creation identity/time and old command results
 survive a new adapter instance and retries.
 
-Writes use QUORUM + SERIAL. Revision-bound reads use SERIAL before/after the
-requested row, including absence. A changed revision raises GroupReadConflictError.
+Canonical writes use QUORUM + SERIAL. One SERIAL partition read fetches the
+revision and the requested working row together. A lookup in the separate
+archive checks the revision again. A change raises GroupReadConflictError.
 Timeout is not CAS rejection: re-read the durable acceptance; only a matching
 saved result confirms success. Missing/unreadable acceptance remains unavailable.
 
@@ -62,10 +63,12 @@ and recovery material must commit inside the canonical boundary before success.
 
 ## Working-set retention and admission
 
-The canonical working set defaults to 256 accepted commands and fails closed
-when full. Direct/Saved sends now archive confirmed results and project effects
-before conditionally retiring working rows/counts. Group command archive/drain
-remains open. Unfinished work has no TTL.
+The canonical working set holds at most 256 accepted commands by default.
+Direct/Saved sends archive confirmed results and project effects before
+conditionally retiring working rows/counts. On a full group journal the runtime
+copies one immutable result to V006, then checks the head and row revisions in
+the conditional retirement batch. Readers resolve retries from either copy.
+Unfinished work has no TTL.
 Readers must prefer newer working rows over archived projections. Retiring a row
 must prove that its exact version is durable in projections and that no newer
 mutation is being discarded. Old repair must not overwrite newer message,
