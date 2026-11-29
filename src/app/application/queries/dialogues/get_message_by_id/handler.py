@@ -5,7 +5,7 @@ from app.application.exceptions.groups import (
     GroupReadConflictError,
     MessageNotFoundError,
 )
-from app.application.ports.reading import MessageReadsProtocol
+from app.application.ports.queries.messages import MessageReadsProtocol
 from app.application.queries.dialogues.get_dialog_kind.handler import (
     GetDialogKindHandler,
 )

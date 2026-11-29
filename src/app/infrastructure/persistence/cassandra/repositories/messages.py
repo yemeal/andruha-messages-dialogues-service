@@ -1,4 +1,4 @@
-"""Global send reservations and dialog-local, conditional message acceptance."""
+"""Глобально резервирует ключи отправки и условно принимает сообщения в диалоге."""
 
 import asyncio
 from contextlib import suppress
@@ -41,8 +41,14 @@ from app.infrastructure.persistence.cassandra.projections.views import (
 )
 from app.infrastructure.persistence.cassandra.recovery.outbox import CassandraOutbox
 from app.infrastructure.persistence.cassandra.recovery.work import CassandraWork
+from app.infrastructure.persistence.cassandra.repositories.direct_receipts import (
+    CassandraDirectReceipts,
+)
 from app.infrastructure.persistence.cassandra.repositories.group_commands import (
     dialog_from_state,
+)
+from app.infrastructure.persistence.cassandra.repositories.group_receipts import (
+    CassandraGroupReceipts,
 )
 from app.infrastructure.persistence.cassandra.repositories.message_acceptance import (
     SendAcceptance,
@@ -118,6 +124,8 @@ class CassandraMessages:
         self.views = CassandraMessageViews(self.session)
         self.changes = CassandraMessageChanges(self.views)
         self.outbox = CassandraOutbox(self.session)
+        self.direct_receipts = CassandraDirectReceipts(self.views, self.outbox)
+        self.group_receipts = CassandraGroupReceipts(self)
         self.work = CassandraWork(self.session, kind="sends")
         self.events = EventFactory()
 
@@ -504,6 +512,8 @@ class CassandraMessages:
     async def repair_pending(self, *, limit: int = 32) -> int:
         repaired = await self.views.groups.repair_pending(limit)
         repaired += await self.changes.repair_pending(limit)
+        repaired += await self.direct_receipts.repair_pending(limit)
+        repaired += await self.group_receipts.repair_pending(limit)
         for task in await self.work.pending(limit=limit):
             key = MessageSendKey.model_validate_json(task.payload)
             record = await self._reservation(key)

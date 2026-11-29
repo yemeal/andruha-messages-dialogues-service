@@ -9,6 +9,7 @@ from app.application.exceptions.dependencies import (
 )
 from app.application.exceptions.dialogues import (
     DialogProjectionsIncompleteError,
+    ReceiptsNotSupportedError,
     UserNotRegisteredError,
 )
 from app.application.exceptions.groups import (
@@ -31,6 +32,7 @@ from app.domain.exceptions.messages import (
     MessageDeletionForbiddenError,
     NotMessageAuthorError,
 )
+from app.domain.exceptions.receipts import NotIncomingMessageError
 from app.infrastructure.bootstrap.messaging import AttachmentsUnavailableError
 from app.infrastructure.security.cursors import ExpiredCursorError, InvalidCursorError
 
@@ -112,6 +114,18 @@ def install_errors(app: FastAPI) -> None:
             )
         elif isinstance(error, MessageDeletedError):
             code, detail, status = "message_deleted", "message has been deleted", 409
+        elif isinstance(error, ReceiptsNotSupportedError):
+            code, detail, status = (
+                "receipts_not_supported",
+                "receipts are unavailable for this dialog",
+                403,
+            )
+        elif isinstance(error, NotIncomingMessageError):
+            code, detail, status = (
+                "receipt_requires_incoming_message",
+                "only incoming messages can be acknowledged",
+                403,
+            )
         elif isinstance(error, UserNotRegisteredError):
             code, detail, status = (
                 "user_not_registered",
@@ -155,6 +169,7 @@ def install_errors(app: FastAPI) -> None:
         MessageSendConflictError,
         MessageEditConflictError,
         MessageVersionConflictError,
+        ReceiptsNotSupportedError,
         UserNotRegisteredError,
         DomainError,
         InvalidCursorError,

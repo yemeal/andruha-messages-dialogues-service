@@ -51,3 +51,8 @@ class ReceiptWatermarkDTO(BaseDTO):
             created_at=receipt.created_at,
             updated_at=receipt.updated_at,
         )
+
+
+class MessageReaderDTO(BaseDTO):
+    reader_id: UUID
+    status_version: int

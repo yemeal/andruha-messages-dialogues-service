@@ -1,4 +1,4 @@
-"""Business HTTP composition; persistence is always the real Cassandra adapter."""
+"""Собирает прикладные сценарии для HTTP и подключает адаптеры Cassandra."""
 
 import asyncio
 import random
@@ -12,6 +12,9 @@ from cassandra.cluster import Session
 from cqltrack.config import Config
 from pydantic import BaseModel
 
+from app.application.commands.dialogues.advance_direct_receipt.handler import (
+    AdvanceDirectReceiptHandler,
+)
 from app.application.commands.dialogues.create_direct.handler import (
     CreateDirectDialogHandler,
 )
@@ -25,6 +28,9 @@ from app.application.commands.dialogues.send_saved_message.handler import (
     SendSavedMessageHandler,
 )
 from app.application.commands.groups.add_member.handler import AddGroupMemberHandler
+from app.application.commands.groups.advance_receipt.handler import (
+    AdvanceGroupReceiptHandler,
+)
 from app.application.commands.groups.create_group.handler import (
     CreateGroupDialogHandler,
 )
@@ -37,6 +43,9 @@ from app.application.commands.groups.rename import RenameGroupDialogHandler
 from app.application.commands.groups.send_message.handler import SendGroupMessageHandler
 from app.application.commands.groups.transfer_ownership import (
     TransferGroupOwnershipHandler,
+)
+from app.application.commands.messaging.advance_receipt_facade import (
+    AdvanceReceiptFacadeHandler,
 )
 from app.application.commands.messaging.delete_message.handler import (
     DeleteMessageHandler,
@@ -62,6 +71,9 @@ from app.application.queries.dialogues.get_message_by_id.handler import (
 from app.application.queries.dialogues.get_message_history.handler import (
     GetMessageHistoryHandler,
 )
+from app.application.queries.dialogues.get_message_readers.handler import (
+    GetMessageReadersHandler,
+)
 from app.application.queries.dialogues.get_sync_events.handler import (
     GetSyncEventsHandler,
 )
@@ -86,6 +98,9 @@ from app.infrastructure.persistence.cassandra.repositories.dialogues import (
 from app.infrastructure.persistence.cassandra.repositories.messages import (
     CassandraGroupSends,
     CassandraMessages,
+)
+from app.infrastructure.persistence.cassandra.repositories.receipt_watermarks import (
+    CassandraReceiptWatermarks,
 )
 from app.infrastructure.security.access_tokens import AccessTokenVerifier
 from app.infrastructure.security.cursors import CursorCodec
@@ -193,6 +208,18 @@ class MessagingRuntime:
         self.get_dialog_kind = GetDialogKindHandler(
             self.direct, self.saved, self.groups
         )
+        self.advance_receipt = AdvanceReceiptFacadeHandler(
+            self.groups,
+            AdvanceDirectReceiptHandler(
+                self.direct,
+                self.messages,
+                self.messages.direct_receipts,
+                utc_now,
+                uuid7,
+            ),
+            AdvanceGroupReceiptHandler(self.messages.group_receipts, utc_now, uuid7),
+            dialog_access=self.get_dialog_kind,
+        )
         self.get_dialog_by_id = GetDialogByIdHandler(
             self.get_dialog_kind, self.views, profiles
         )
@@ -200,8 +227,12 @@ class MessagingRuntime:
         self.get_message_by_id = GetMessageByIdHandler(
             self.get_dialog_kind, self.messages
         )
+        receipt_reads = CassandraReceiptWatermarks(self.session)
+        self.get_message_readers = GetMessageReadersHandler(
+            self.get_dialog_kind, self.messages, receipt_reads
+        )
         self.get_message_history = GetMessageHistoryHandler(
-            self.get_dialog_kind, self.messages
+            self.get_dialog_kind, self.messages, receipt_reads
         )
         self.get_dialog_list = GetDialogListHandler(self.views)
         self.get_sync_events = GetSyncEventsHandler(self.views)

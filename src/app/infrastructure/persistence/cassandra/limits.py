@@ -1,4 +1,4 @@
-"""Bounded storage work and page sizes; persisted bucket widths are immutable."""
+"""Лимиты хранилища и выборок, включая фиксированный размер сегмента данных."""
 
 BUCKET_SIZE = 256
 WORK_SHARDS = 16
@@ -8,3 +8,4 @@ MAX_USER_PENDING_BYTES = 1_048_576
 WORK_SCAN_PAGE_SIZE = 16
 GROUP_READ_CONCURRENCY = 8
 MAX_IDLE_REPAIR_SECONDS = 16
+RECEIPT_FANOUT_PAGES = 4

@@ -2,7 +2,7 @@ from uuid import UUID
 
 from pydantic import Field
 
-from app.application.dto.reading import DialogBatch
+from app.application.dto.dialogues import DialogBatch
 from app.application.queries.base import BaseQuery
 
 

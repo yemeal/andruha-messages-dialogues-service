@@ -10,6 +10,7 @@
 | --- | --- | --- |
 | `dialogues/create_direct` | `CreateDirectDialogCommand` / `CreateDirectDialogHandler` | `CreateDirectDialogResult` |
 | `dialogues/create_saved` | `CreateSavedDialogCommand` / `CreateSavedDialogHandler` | `CreateSavedDialogResult` |
+| `dialogues/advance_direct_receipt` | `AdvanceDirectReceiptCommand` / `AdvanceDirectReceiptHandler` | `AdvanceDirectReceiptResult` |
 | `groups/add_member` | `AddGroupMemberCommand` / `AddGroupMemberHandler` | `GroupDialogDTO` |
 | `groups/remove_member` | `RemoveGroupMemberCommand` / `RemoveGroupMemberHandler` | `GroupDialogDTO` |
 | `groups/leave_group` | `LeaveGroupCommand` / `LeaveGroupHandler` | `None` |
@@ -35,9 +36,12 @@ result = await handler(CreateDirectDialogCommand(actor_id=actor_id, peer_id=peer
 возвращает сообщения и верхнюю позицию страницы. Роутер кодирует её в HTTP-курсор.
 
 В `queries/dialogues/` находятся чтение карточки, списка, истории, одного
-сообщения и событий sync. Запрос типа диалога проверяет доступ к Direct или
-Saved перед чтением и выбором команды отправки. В `queries/groups/` обработчик
-читает актуальный состав группы и проверяет права перед выдачей её состояния.
+сообщения, списка прочитавших и событий sync. Порты в `ports/queries/` разделены
+по карточкам (`dialogues.py`), сообщениям (`messages.py`), подтверждениям
+(`receipts.py`) и журналу (`sync.py`). `dto/dialogues.py` содержит модели
+карточек, `dto/sync.py` содержит записи и страницы журнала. Запрос типа диалога
+проверяет доступ перед чтением. В `queries/groups/` обработчик читает актуальный
+состав группы и проверяет права перед выдачей её состояния.
 
 ## Каноническое создание
 

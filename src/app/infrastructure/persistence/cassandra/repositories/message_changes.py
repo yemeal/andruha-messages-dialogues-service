@@ -1,10 +1,10 @@
-"""Versioned message changes in the same Cassandra journal as group commands."""
+"""Изменения сообщений с проверкой версии в общем журнале команд Cassandra."""
 
 import asyncio
 from typing import TYPE_CHECKING
 from uuid import UUID
 
-from pydantic import BaseModel, TypeAdapter
+from pydantic import TypeAdapter
 
 from app.application.dto.messages import EditGroupMessageTextResult, MessageTombstoneDTO
 from app.application.events.factory import EventFactory, message_event_for_recipient
@@ -21,11 +21,9 @@ from app.domain.aggregates.direct_dialog import DirectDialog
 from app.domain.aggregates.group_dialog import GroupDialog
 from app.domain.aggregates.message import Message
 from app.infrastructure.persistence.cassandra.driver.records import storage_boundary
-from app.infrastructure.persistence.cassandra.driver.statements import (
-    conditional_write,
-)
-from app.infrastructure.persistence.cassandra.limits import (
-    MAX_ATTEMPTS,
+from app.infrastructure.persistence.cassandra.recovery.commands import (
+    CommandWork,
+    complete_command_projection,
 )
 from app.infrastructure.persistence.cassandra.recovery.outbox import CassandraOutbox
 from app.infrastructure.persistence.cassandra.recovery.work import CassandraWork
@@ -44,16 +42,6 @@ if TYPE_CHECKING:
 
 EDIT_INTENT = TypeAdapter(MessageEditIntent)
 DELETE_INTENT = TypeAdapter(DeleteMessageIntent)
-
-
-class _ChangeWork(BaseModel):
-    dialog_id: UUID
-    command_id: UUID
-    revision: int
-
-    @property
-    def key(self) -> str:
-        return f"{self.dialog_id}:{self.command_id}@{self.revision}"
 
 
 class CassandraMessageChanges:
@@ -167,7 +155,7 @@ class CassandraMessageChanges:
         intent_json: str,
         result: EditGroupMessageTextResult | MessageTombstoneDTO,
     ) -> bool:
-        task = _ChangeWork(
+        task = CommandWork(
             dialog_id=expected.dialog.id,
             command_id=command_id,
             revision=expected.revision,
@@ -203,40 +191,18 @@ class CassandraMessageChanges:
         await self._finish(task)
         return applied
 
-    async def _finish(self, task: _ChangeWork) -> None:
-        dialog_id = task.dialog_id
-        for _ in range(MAX_ATTEMPTS):
-            head = await self.journal.revision(dialog_id)
-            if head is None:
-                raise StorageUnavailableError("Message dialog is missing")
-            record = await self.journal.working_command(dialog_id, task.command_id)
-            if record is None:
-                if head.revision == task.revision:
-                    # A worker may see a task before the sender reaches the LWT.
-                    # Fence that attempt before discarding its recovery entry.
-                    await self.views.session.execute(
-                        conditional_write(
-                            "UPDATE canonical_rows SET revision=%s WHERE dialog_id=%s "
-                            "AND row_key='state' IF revision=%s",
-                            partition=dialog_id,
-                        ),
-                        (head.revision + 1, dialog_id, head.revision),
-                    )
-                    continue
-                break
-            if record.command_kind not in CHANGE_KINDS:
-                break
-            change = MessageChange.model_validate_json(record.result)
-            await self._project(task, change)
-            if await self.journal.archive_command(
-                dialog_id, head, "command:" + str(task.command_id), record
-            ):
-                break
-        else:
-            raise StorageUnavailableError("Message change retirement is busy")
-        await self.work.remove(task.key, task.model_dump_json())
+    async def _finish(self, task: CommandWork) -> None:
+        await complete_command_projection(
+            self.journal,
+            self.work,
+            task,
+            CHANGE_KINDS,
+            lambda result: self._project(
+                task, MessageChange.model_validate_json(result)
+            ),
+        )
 
-    async def _project(self, task: _ChangeWork, change: MessageChange) -> None:
+    async def _project(self, task: CommandWork, change: MessageChange) -> None:
         if change.candidate is None:
             return
         if change.event is None:
@@ -277,5 +243,5 @@ class CassandraMessageChanges:
     async def repair_pending(self, limit: int) -> int:
         tasks = await self.work.pending(limit=limit)
         for item in tasks:
-            await self._finish(_ChangeWork.model_validate_json(item.payload))
+            await self._finish(CommandWork.model_validate_json(item.payload))
         return len(tasks)

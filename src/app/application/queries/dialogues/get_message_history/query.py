@@ -14,3 +14,4 @@ class GetMessageHistoryQuery(BaseQuery[GetMessageHistoryResult]):
     after: int = Field(ge=0)
     through: int | None
     limit: int = Field(ge=1)
+    include_receipts: bool = Field(default=False)

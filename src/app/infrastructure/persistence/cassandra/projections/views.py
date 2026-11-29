@@ -1,4 +1,4 @@
-"""Position-bucketed history and a repairable, sequenced journal per user."""
+"""Хранит историю по сегментам позиций и восстанавливает журнал пользователя."""
 
 import asyncio
 from itertools import batched
@@ -6,21 +6,22 @@ from uuid import UUID
 
 from cassandra.cluster import Session
 
+from app.application.dto.dialogues import DialogBatch, DialogSummary
 from app.application.dto.groups import GroupDialogDTO
 from app.application.dto.messages import (
     MessageSnapshotDTO,
     message_snapshot,
 )
-from app.application.dto.reading import DialogBatch, DialogSummary, SyncBatch, SyncEntry
+from app.application.dto.sync import SyncBatch, SyncEntry
 from app.application.exceptions.dependencies import StorageUnavailableError
 from app.application.exceptions.groups import GroupReadConflictError
 from app.application.ports.persistence.models import GroupSnapshot
 from app.application.ports.projections.dialogues import GroupDepartureEvent
-from app.application.ports.reading import MAX_PAGE_SIZE
 from app.application.queries.dialogues.get_sync_events.handler import (
     GetSyncEventsHandler,
 )
 from app.application.queries.dialogues.get_sync_events.query import GetSyncEventsQuery
+from app.application.queries.limits import MAX_PAGE_SIZE
 from app.domain.aggregates.direct_dialog import DirectDialog
 from app.domain.aggregates.group_dialog import GroupDialog
 from app.domain.aggregates.message import Message

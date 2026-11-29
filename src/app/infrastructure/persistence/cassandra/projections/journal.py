@@ -1,12 +1,14 @@
-"""Publication of per-user dialog cards and sequenced sync events."""
+"""Публикация карточек диалогов и упорядоченных событий синхронизации."""
 
 from typing import Literal
 from uuid import UUID, uuid5
 
 from pydantic import BaseModel, Field
 
+from app.application.dto.dialogues import DialogSummary
 from app.application.dto.messages import MessageTombstoneDTO, message_snapshot
-from app.application.dto.reading import DialogSummary, SyncEntry
+from app.application.dto.receipts import ReceiptWatermarkDTO
+from app.application.dto.sync import SyncEntry
 from app.application.exceptions.dependencies import StorageUnavailableError
 from app.application.ports.projections.dialogues import GroupDepartureEvent
 from app.domain.aggregates.direct_dialog import DirectDialog
@@ -86,13 +88,38 @@ class RemovalNotice(BaseModel):
         )
 
 
+class ReceiptNotice(BaseModel):
+    event_id: UUID
+    event_type: str
+    sequence: int = Field(default=0)
+    receipt: ReceiptWatermarkDTO
+    group_scoped: bool = Field(default=False)
+
+    @property
+    def key(self) -> str:
+        return f"{self.event_type}:{self.event_id}"
+
+    def entry(self) -> SyncEntry:
+        return SyncEntry(
+            sequence=self.sequence,
+            event_id=self.event_id,
+            type=self.event_type,
+            dialog_id=self.receipt.dialog_id,
+            receipt=self.receipt,
+            group_scoped=self.group_scoped,
+        )
+
+
+type UserProjectionChange = (
+    DialogChange | RemovalNotice | GroupChangeNotice | ReceiptNotice
+)
+
+
 class _State(BaseModel):
     last_sequence: int = Field(default=0)
     published_sequence: int = Field(default=0)
     published_card: int | None = None
-    pending: tuple[DialogChange | RemovalNotice | GroupChangeNotice, ...] = Field(
-        default=()
-    )
+    pending: tuple[UserProjectionChange, ...] = Field(default=())
 
 
 class _Bounds(BaseModel):
@@ -182,7 +209,9 @@ class UserProjectionJournal:
         return _BucketLink.model_validate(row, from_attributes=True).next_bucket
 
     async def index_existing_cards(self, user_id: UUID) -> bool:
-        """Backfill immutable gaps up to one published snapshot, then fence its upper bound."""
+        """
+        Индексирует пропуски до опубликованной границы и сверяет ревизию перед записью.
+        """
         revision, state = await self._state(user_id)
         if not revision:
             return True
@@ -266,10 +295,8 @@ class UserProjectionJournal:
             )
         return page.was_applied
 
-    async def _effect(
-        self, user_id: UUID, change: DialogChange | RemovalNotice | GroupChangeNotice
-    ) -> None:
-        if isinstance(change, (RemovalNotice, GroupChangeNotice)):
+    async def _effect(self, user_id: UUID, change: UserProjectionChange) -> None:
+        if not isinstance(change, DialogChange):
             await self._publish_entry(user_id, change.key, change.entry())
             return
         if change.message is None:
@@ -406,9 +433,7 @@ class UserProjectionJournal:
             revision, state = await self._state(user_id)
         raise StorageUnavailableError("User projection is busy")
 
-    async def append(
-        self, user_id: UUID, change: DialogChange | RemovalNotice | GroupChangeNotice
-    ) -> None:
+    async def append(self, user_id: UUID, change: UserProjectionChange) -> None:
         for _ in range(MAX_ATTEMPTS):
             revision, state = await self._state(user_id)
             # Read the durable receipt AFTER the head. Retirement advances revision,
