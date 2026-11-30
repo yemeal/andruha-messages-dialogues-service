@@ -12,7 +12,7 @@ REJECTION_CODE_PATTERN = re.compile(r"^[a-z][a-z0-9]*(?:[._][a-z0-9]+)+$")
 
 
 class BaseEventModel(BaseModel):
-    """Базовый класс для всех моделей событий с поддержкой camelCase в wire-контрактах."""
+    """Базовая модель события с именами полей в camelCase при сериализации."""
 
     model_config = ConfigDict(
         alias_generator=to_camel,
@@ -69,6 +69,15 @@ class MessageCreatedPayload(BaseEventModel):
     message: MessageSnapshotDTO
 
 
+class MessageChangePayload(BaseEventModel):
+    target_user_id: UUID
+    dialog_id: UUID
+    message_id: UUID
+    position: int = Field(ge=1)
+    version: int = Field(ge=2)
+    is_deleted: bool
+
+
 class ReceiptWatermarkAdvancedPayload(BaseEventModel):
     """Полезная нагрузка события receipt.watermark_advanced.v1."""
 
@@ -86,8 +95,22 @@ class ReceiptWatermarkAdvancedPayload(BaseEventModel):
         return self
 
 
+class ReceiptCheckpointPayload(BaseEventModel):
+    message_id: UUID
+    position: int = Field(ge=1)
+
+
+class GroupReceiptWatermarkAdvancedPayload(BaseEventModel):
+    target_user_id: UUID
+    dialog_id: UUID
+    reader_id: UUID
+    status_version: int = Field(ge=2)
+    delivered_through: ReceiptCheckpointPayload
+    read_through: ReceiptCheckpointPayload | None
+
+
 class MessageRejectedPayload(BaseEventModel):
-    """Полезная нагрузка события message.rejected.v1 (при постоянном отказе)."""
+    """Данные события `message.rejected.v1` при окончательном отказе."""
 
     target_user_id: UUID
     client_message_id: UUID
@@ -104,9 +127,7 @@ class MessageRejectedPayload(BaseEventModel):
 
 
 class EventEnvelope[PayloadT: BaseEventModel](BaseEventModel):
-    """
-    Унифицированный конверт интеграционных событий Andruha (event-envelope.v1).
-    """
+    """Общий конверт интеграционных событий по контракту `event-envelope.v1`."""
 
     event_id: UUID = Field(default_factory=uuid7)
     event_type: str = Field(min_length=1, max_length=200)

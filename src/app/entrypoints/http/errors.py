@@ -9,15 +9,30 @@ from app.application.exceptions.dependencies import (
 )
 from app.application.exceptions.dialogues import (
     DialogProjectionsIncompleteError,
+    ReceiptsNotSupportedError,
     UserNotRegisteredError,
 )
 from app.application.exceptions.groups import (
+    ConcurrentModificationError,
     DialogNotFoundError,
+    GroupCreationConflictError,
+    GroupMembershipConflictError,
+    GroupMetadataConflictError,
+    GroupOwnershipConflictError,
+    MessageEditConflictError,
     MessageNotFoundError,
     MessageSendConflictError,
+    MessageVersionConflictError,
 )
 from app.domain.exceptions.base import DomainError
 from app.domain.exceptions.dialogues import NotDialogParticipantError
+from app.domain.exceptions.groups import CannotRemoveOwnerError
+from app.domain.exceptions.messages import (
+    MessageDeletedError,
+    MessageDeletionForbiddenError,
+    NotMessageAuthorError,
+)
+from app.domain.exceptions.receipts import NotIncomingMessageError
 from app.infrastructure.bootstrap.messaging import AttachmentsUnavailableError
 from app.infrastructure.security.cursors import ExpiredCursorError, InvalidCursorError
 
@@ -29,6 +44,7 @@ def install_errors(app: FastAPI) -> None:
             error,
             (
                 StorageUnavailableError,
+                ConcurrentModificationError,
                 IdentityUnavailableError,
                 ProjectionUnavailableError,
                 DialogProjectionsIncompleteError,
@@ -44,8 +60,72 @@ def install_errors(app: FastAPI) -> None:
             (DialogNotFoundError, MessageNotFoundError, NotDialogParticipantError),
         ):
             code, detail, status = "not_found", "resource not found", 404
+        elif isinstance(error, GroupCreationConflictError):
+            code, detail, status = (
+                "group_create_conflict",
+                "creation key already used",
+                409,
+            )
+        elif isinstance(error, CannotRemoveOwnerError):
+            code, detail, status = (
+                "owner_protected",
+                "group owner cannot be removed",
+                409,
+            )
+        elif isinstance(
+            error, (GroupMetadataConflictError, GroupOwnershipConflictError)
+        ):
+            code, detail, status = (
+                "group_command_conflict",
+                "command key already used",
+                409,
+            )
+        elif isinstance(error, GroupMembershipConflictError):
+            code, detail, status = (
+                "membership_conflict",
+                "membership key already used",
+                409,
+            )
         elif isinstance(error, MessageSendConflictError):
             code, detail, status = "send_conflict", "send identity already used", 409
+        elif isinstance(error, MessageEditConflictError):
+            code, detail, status = (
+                "message_command_conflict",
+                "command key already used",
+                409,
+            )
+        elif isinstance(error, MessageVersionConflictError):
+            code, detail, status = (
+                "message_version_conflict",
+                "message version changed",
+                412,
+            )
+        elif isinstance(error, NotMessageAuthorError):
+            code, detail, status = (
+                "message_edit_forbidden",
+                "only the author can edit",
+                403,
+            )
+        elif isinstance(error, MessageDeletionForbiddenError):
+            code, detail, status = (
+                "message_delete_forbidden",
+                "only the author or current group owner can delete",
+                403,
+            )
+        elif isinstance(error, MessageDeletedError):
+            code, detail, status = "message_deleted", "message has been deleted", 409
+        elif isinstance(error, ReceiptsNotSupportedError):
+            code, detail, status = (
+                "receipts_not_supported",
+                "receipts are unavailable for this dialog",
+                403,
+            )
+        elif isinstance(error, NotIncomingMessageError):
+            code, detail, status = (
+                "receipt_requires_incoming_message",
+                "only incoming messages can be acknowledged",
+                403,
+            )
         elif isinstance(error, UserNotRegisteredError):
             code, detail, status = (
                 "user_not_registered",
@@ -75,13 +155,21 @@ def install_errors(app: FastAPI) -> None:
         )
 
     for error_type in (
+        ConcurrentModificationError,
+        GroupMembershipConflictError,
+        GroupMetadataConflictError,
+        GroupOwnershipConflictError,
         StorageUnavailableError,
         IdentityUnavailableError,
         ProjectionUnavailableError,
         DialogProjectionsIncompleteError,
         DialogNotFoundError,
+        GroupCreationConflictError,
         MessageNotFoundError,
         MessageSendConflictError,
+        MessageEditConflictError,
+        MessageVersionConflictError,
+        ReceiptsNotSupportedError,
         UserNotRegisteredError,
         DomainError,
         InvalidCursorError,

@@ -25,6 +25,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PATH="/app/.venv/bin:$PATH" \
     PYTHONPATH="/app/src"
 
+RUN apt-get update \
+    && apt-get install --only-upgrade --no-install-recommends -y \
+        libpam-modules libzstd1 zlib1g \
+    && rm -rf /var/lib/apt/lists/*
+
 # Dependencies are installed by uv in the builder; the runtime does not need pip.
 RUN python -m pip uninstall --yes pip \
     && groupadd --gid ${APP_GID} appuser \

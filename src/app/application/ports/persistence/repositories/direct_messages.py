@@ -13,7 +13,7 @@ class DirectMessageRepositoryProtocol(Protocol):
     """
 
     async def get_by_send_key(self, send_key: MessageSendKey) -> Message | None:
-        """Поиск сообщения по составному ключу отправки (sender_id, client_message_id)."""
+        """Читает завершённую отправку. Резервацию завершает явная команда записи."""
         ...
 
     async def get_last_position(self, dialog_id: UUID) -> int:

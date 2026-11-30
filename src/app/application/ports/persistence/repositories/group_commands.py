@@ -1,8 +1,11 @@
 from typing import Protocol
 from uuid import UUID
 
-from app.application.dto.messages import EditGroupMessageTextResult
+from app.application.dto.messages import EditGroupMessageTextResult, MessageTombstoneDTO
 from app.application.ports.persistence.models import (
+    DeleteMessageAcceptance,
+    DeleteMessageIntent,
+    DialogSnapshot,
     GroupCreationAcceptance,
     GroupCreationIntent,
     GroupEditAcceptance,
@@ -28,39 +31,37 @@ class GroupCreationRepositoryProtocol(Protocol):
     async def get_creation_result(
         self, command_id: UUID
     ) -> GroupCreationAcceptance | None:
-        """Read immutable acceptance by the globally unique create operation ID."""
+        """Читает неизменяемый результат по глобальному ID операции создания."""
         ...
 
     async def create_or_get_group(
         self, group: GroupDialog, *, command_id: UUID, intent: GroupCreationIntent
     ) -> GroupCreationAcceptance:
-        """Atomically save canonical revision=1 and creation intent/result.
+        """
+        Атомарно сохраняет группу с ревизией 1, параметры и результат создания.
 
-        group.id equals command_id: the initial state and acceptance belong to
-        one Cassandra partition. Return the saved winner on concurrent retry.
-        Unknown outcomes must be resolved by acceptance or raised as unavailable.
+        ID группы совпадает с ID операции. При конкуренции возвращает сохранённый
+        результат. Неизвестный исход проверяет по записи операции или сообщает о
+        недоступности.
         """
         ...
 
     async def get_by_id(self, dialog_id: UUID) -> GroupSnapshot | None:
-        """Read current membership for projection repair; do not replay old state."""
+        """Читает актуальный состав группы для восстановления проекций."""
         ...
 
 
 class GroupRevisionRepositoryProtocol(Protocol):
-    """Все чтения at_revision относятся к одной атомарной истории группы.
+    """
+    Чтения на `at_revision` подтверждают наличие или отсутствие данных на одной ревизии
+    группы.
 
-    Изменение наблюдаемых данных продвигает общую revision, включая будущее
-    сохранение редактирования Message. Отдельная eventual projection
-    не является источником командных чтений без подтверждения этой ревизии.
-    Запрошенная ревизия должна включать и отсутствие записи. Если адаптер
-    не может подтвердить состояние именно этой ревизии, он поднимает
-    GroupReadConflictError, а не возвращает устаревший объект или None.
-    StorageUnavailableError остаётся ошибкой доступности, а не конфликтом.
+    При неподтверждённой ревизии выдаёт `GroupReadConflictError`. При недоступности
+    хранилища выдаёт `StorageUnavailableError`.
     """
 
     async def get_by_id(self, dialog_id: UUID) -> GroupSnapshot | None:
-        """Читает согласованные group/revision/last_position в отдельные объекты."""
+        """Читает изолированный снимок группы, ревизии и последней позиции сообщения."""
         ...
 
 
@@ -68,34 +69,18 @@ class GroupCommitRepositoryProtocol(GroupRevisionRepositoryProtocol, Protocol):
     async def try_commit(
         self, expected: GroupSnapshot, mutation: GroupMutation, *, command_id: UUID
     ) -> bool:
-        """Сравнивает ревизию и атомарно сохраняет результат одной команды.
+        """
+        Атомарно сверяет ревизию группы, фиксирует результат команды и продвигает
+        ревизию.
 
-        Все команды группы, включая изменение состава и no-op, используют
-        эту границу. Успех одновременно сохраняет mutation, новую ревизию,
-        позицию сообщения (для отправки), а также durable
-        подтверждение command_id.
-        None означает условный fence без изменения доменных агрегатов.
+        `mutation=None` подтверждает актуальность прав. Отправка резервирует ключ и ID и
+        занимает позицию `last_position + 1`. Правка сверяет версию сообщения и
+        сохраняет атрибуты отправки. Подтверждение сохраняет ID, повышает версию на один
+        и запрещает откат границ.
 
-        Новое Message условно резервирует send key и ID, а позиция равна
-        last_position + 1. Существующий ключ не создаёт новую запись даже
-        при ошибочном отсутствии результата предварительного чтения.
-        Мутация Message с version > 1 (редактирование текста) проверяет
-        совпадение expected_message_version (версия в хранилище равна version - 1),
-        сохранение неизменных атрибутов отправки и увеличивает revision группы
-        без изменения last_position.
-        ReceiptWatermark сохраняет ID, read/delivered не уменьшаются;
-        версия кандидата следует непосредственно за сохранённой версией.
-        Эти условия проверяются вместе с revision; нарушение даёт False
-        без записи, включая продвижение revision и позиции.
-
-        False означает доказанный конфликт БЕЗ каких-либо записей. Неизвестный
-        исход разрешается по durable подтверждению command_id; неразрешённый
-        исход выражается StorageUnavailableError и никогда не превращается
-        в False. Адаптер запрещает обычные записи в обход этой границы.
-
-        Для Cassandra: условный batch одной таблицы/partition, включающий
-        проверку revision и запись результата; последовательные CAS и INSERT
-        в разных partitions не удовлетворяют контракту.
+        При доказанном конфликте возвращает `False` без записи. Неизвестный исход
+        проверяет по `command_id` или сообщает `StorageUnavailableError`. Граница записи
+        описана в ADR-0001.
         """
         ...
 
@@ -104,7 +89,10 @@ class GroupMembershipRepositoryProtocol(GroupRevisionRepositoryProtocol, Protoco
     async def get_membership_result(
         self, dialog_id: UUID, command_id: UUID, *, at_revision: int
     ) -> GroupMembershipAcceptance | None:
-        """Результат команды состава на at_revision; отсутствие тоже согласовано."""
+        """
+        Читает результат команды состава или подтверждает его отсутствие на заданной
+        ревизии.
+        """
         ...
 
     async def try_commit_membership(
@@ -115,88 +103,146 @@ class GroupMembershipRepositoryProtocol(GroupRevisionRepositoryProtocol, Protoco
         command_id: UUID,
         intent: GroupMembershipIntent,
     ) -> bool:
-        """Одна атомарная граница для состава, revision и результата команды.
+        """
+        Атомарно сохраняет состав, ревизию, параметры и результат команды.
 
-        Применяет гарантии try_commit; command_id уникален внутри dialog_id.
-        Успех сохраняет intent и GroupDialogDTO принятого candidate в той же
-        операции. Повторно занятый command_id даёт False без записей; handler
-        читает сохранённый результат. Неизвестный исход разрешается этим же
-        стабильным command_id либо выражается StorageUnavailableError.
-        Материал незавершённого восстановления не удаляется по TTL.
+        Занятый `command_id` в том же диалоге даёт `False` без записи. Неизвестный исход
+        проверяет по сохранённому результату или сообщает `StorageUnavailableError`.
+        Данные сохраняются до завершения восстановления.
         """
         ...
 
 
-class GroupReceiptRepositoryProtocol(GroupCommitRepositoryProtocol, Protocol):
+class GroupReceiptRepositoryProtocol(GroupRevisionRepositoryProtocol, Protocol):
+    async def try_commit(
+        self,
+        expected: GroupSnapshot,
+        mutation: ReceiptWatermark | None,
+        *,
+        command_id: UUID,
+    ) -> bool:
+        """Условно сохраняет подтверждение или сверяет ревизию без изменения границ."""
+        ...
+
     async def get_message(
         self, dialog_id: UUID, message_id: UUID, *, at_revision: int
     ) -> Message | None:
-        """Изолированное сообщение указанного диалога на at_revision."""
+        """Читает изолированное сообщение диалога на заданной ревизии."""
         ...
 
     async def get_receipt(
         self, dialog_id: UUID, user_id: UUID, *, at_revision: int
     ) -> ReceiptWatermark | None:
-        """Изолированный watermark на at_revision; query не меняет хранилище."""
+        """Читает изолированные границы доставки и прочтения на заданной ревизии."""
         ...
+
+
+class GroupSendRepositoryProtocol(GroupRevisionRepositoryProtocol, Protocol):
+    async def get_sent_message(
+        self, dialog_id: UUID, send_key: MessageSendKey, *, at_revision: int
+    ) -> Message | None: ...
+
+    async def try_commit(
+        self, expected: GroupSnapshot, mutation: Message | None, *, command_id: UUID
+    ) -> bool: ...
 
 
 class GroupMessageRepositoryProtocol(GroupCommitRepositoryProtocol, Protocol):
     async def get_message_by_id(
         self, dialog_id: UUID, message_id: UUID, *, at_revision: int
     ) -> Message | None:
-        """Изолированное сообщение указанного диалога по ID на at_revision."""
+        """Читает изолированное сообщение по ID в диалоге на заданной ревизии."""
         ...
 
     async def get_sent_message(
         self, dialog_id: UUID, send_key: MessageSendKey, *, at_revision: int
     ) -> Message | None:
-        """Изолированная текущая редакция по ключу на at_revision.
+        """
+        Читает текущую редакцию сообщения по ключу на заданной ревизии.
 
-        До редактирования handler сравнивает всё нормализованное содержимое.
-        После редактирования различия текста не влияют на распознавание replay;
-        неизменяемые поля по-прежнему должны совпадать. Для этой проверки
-        исходный текст и fingerprint не сохраняются.
+        При повторе до правки сверяют нормализованное содержимое, после неё — диалог,
+        автора и вложения в исходном порядке.
         """
         ...
 
 
-class GroupEditRepositoryProtocol(GroupCommitRepositoryProtocol, Protocol):
+class MessageChangeRepositoryProtocol[Snapshot: DialogSnapshot](Protocol):
+    async def get_by_id(self, dialog_id: UUID) -> Snapshot | None: ...
+
+    async def try_commit(
+        self, expected: Snapshot, mutation: None, *, command_id: UUID
+    ) -> bool: ...
+
     async def get_message_by_id(
         self, dialog_id: UUID, message_id: UUID, *, at_revision: int
     ) -> Message | None: ...
 
+
+class MessageEditRepositoryProtocol[Snapshot: DialogSnapshot](
+    MessageChangeRepositoryProtocol[Snapshot], Protocol
+):
     async def get_edit_result(
         self, dialog_id: UUID, command_id: UUID, *, at_revision: int
     ) -> GroupEditAcceptance | None:
-        """Read immutable command intent/result at a confirmed revision."""
+        """
+        Читает неизменяемые параметры и результат правки на подтверждённой ревизии.
+        """
         ...
 
     async def try_commit_edit(
         self,
-        expected: GroupSnapshot,
+        expected: Snapshot,
         candidate: Message | None,
         *,
         command_id: UUID,
         intent: GroupEditIntent,
         result: EditGroupMessageTextResult,
     ) -> bool:
-        """Atomically bind edit/no-op, revision and immutable command result.
+        """
+        Атомарно сохраняет ревизию и неизменяемый результат редактирования, в том числе
+        при совпадении текста.
 
-        A previously accepted command ID returns False without writes; the
-        handler reloads its saved result. Unknown outcomes are resolved from
-        that record or raised as StorageUnavailableError, never False.
-        Replay uses try_commit(None) to fence current membership without
-        replacing the saved result or changing message version/edit time.
+        Занятый ID даёт `False` без записи. Неизвестный исход проверяет по записи
+        команды или сообщает `StorageUnavailableError`. При повторе `try_commit(None)`
+        подтверждает актуальность прав, сохраняя результат и версию сообщения.
         """
         ...
+
+
+class GroupEditRepositoryProtocol(
+    GroupCommitRepositoryProtocol,
+    MessageEditRepositoryProtocol[GroupSnapshot],
+    Protocol,
+):
+    """Порт групповых команд с поддержкой редактирования сообщений."""
+
+
+class MessageDeleteRepositoryProtocol[Snapshot: DialogSnapshot](
+    MessageChangeRepositoryProtocol[Snapshot], Protocol
+):
+    async def get_delete_result(
+        self, dialog_id: UUID, command_id: UUID, *, at_revision: int
+    ) -> DeleteMessageAcceptance | None: ...
+
+    async def try_commit_delete(
+        self,
+        expected: Snapshot,
+        candidate: Message | None,
+        *,
+        command_id: UUID,
+        intent: DeleteMessageIntent,
+        result: MessageTombstoneDTO,
+    ) -> bool: ...
 
 
 class GroupMetadataRepositoryProtocol(GroupRevisionRepositoryProtocol, Protocol):
     async def get_metadata_result(
         self, dialog_id: UUID, command_id: UUID, *, at_revision: int
     ) -> GroupMetadataAcceptance | None:
-        """Результат команды метаданных на at_revision; отсутствие тоже согласовано."""
+        """
+        Читает результат команды метаданных или подтверждает его отсутствие на заданной
+        ревизии.
+        """
         ...
 
     async def try_commit_metadata(
@@ -207,7 +253,9 @@ class GroupMetadataRepositoryProtocol(GroupRevisionRepositoryProtocol, Protocol)
         command_id: UUID,
         intent: GroupMetadataIntent,
     ) -> bool:
-        """Атомарная проверка ревизии, сохранение новой версии группы и результата команды."""
+        """
+        Проверяет ревизию и атомарно сохраняет новую версию группы и результат команды.
+        """
         ...
 
 
@@ -215,7 +263,10 @@ class GroupOwnershipRepositoryProtocol(GroupRevisionRepositoryProtocol, Protocol
     async def get_ownership_result(
         self, dialog_id: UUID, command_id: UUID, *, at_revision: int
     ) -> GroupOwnershipAcceptance | None:
-        """Результат команды передачи владения на at_revision; отсутствие тоже согласовано."""
+        """
+        Читает результат передачи владения или подтверждает его отсутствие на заданной
+        ревизии.
+        """
         ...
 
     async def try_commit_ownership(
@@ -226,7 +277,10 @@ class GroupOwnershipRepositoryProtocol(GroupRevisionRepositoryProtocol, Protocol
         command_id: UUID,
         intent: GroupOwnershipIntent,
     ) -> bool:
-        """Атомарная проверка ревизии, сохранение нового владельца группы и результата команды."""
+        """
+        Проверяет ревизию и атомарно сохраняет нового владельца группы и результат
+        команды.
+        """
         ...
 
 
@@ -240,4 +294,6 @@ class GroupCommandRepositoryProtocol(
     GroupReceiptRepositoryProtocol,
     Protocol,
 ):
-    """Составной контракт адаптера; handlers зависят от клиентских Protocol."""
+    """
+    Составной порт групповых команд. Каждый обработчик использует порт своего сценария.
+    """

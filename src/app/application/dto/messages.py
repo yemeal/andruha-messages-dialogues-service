@@ -1,6 +1,8 @@
 from datetime import datetime
-from typing import Self
+from typing import Literal, Self
 from uuid import UUID
+
+from pydantic import Field
 
 from app.application.dto.base import BaseDTO
 from app.domain.aggregates.message import Message
@@ -27,7 +29,7 @@ class MessageDTO(BaseDTO):
             sender_id=message.sender_id,
             client_message_id=message.client_message_id.value,
             text=message.text_value,
-            attachment_ids=tuple(item.value for item in message.content.attachments),
+            attachment_ids=tuple(item.value for item in message.attachments),
             position=message.position.value,
             version=message.version,
             created_at=message.created_at,
@@ -36,7 +38,37 @@ class MessageDTO(BaseDTO):
         )
 
 
+class MessageTombstoneDTO(BaseDTO):
+    id: UUID
+    dialog_id: UUID
+    position: int
+    version: int
+    is_deleted: Literal[True] = True
+    legacy_message: MessageDTO | None = Field(default=None, exclude=True)
+
+    @classmethod
+    def from_domain(cls, message: Message) -> Self:
+        return cls(
+            id=message.id,
+            dialog_id=message.dialog_id,
+            position=message.position.value,
+            version=message.version,
+            legacy_message=MessageDTO.from_domain(message)
+            if message.is_deleted
+            else None,
+        )
+
+
+type MessageSnapshotDTO = MessageDTO | MessageTombstoneDTO
+
+
+def message_snapshot(message: Message) -> MessageSnapshotDTO:
+    if message.is_deleted:
+        return MessageTombstoneDTO.from_domain(message)
+    return MessageDTO.from_domain(message)
+
+
 class EditGroupMessageTextResult(BaseDTO):
-    message: MessageDTO
-    group_version: int
+    message: MessageSnapshotDTO
+    group_version: int | None
     changed: bool

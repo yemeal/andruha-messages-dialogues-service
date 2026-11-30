@@ -20,7 +20,7 @@ def run(args, *, capture=False, check=True, timeout=60):
 
 
 def smoke(image, result_file):
-    versions = [1, 2, 3, 4]
+    versions = [1, 2, 3, 4, 5, 6]
     image_id = run(
         ["docker", "image", "inspect", image, "--format", "{{.Id}}"], capture=True
     ).stdout.strip()

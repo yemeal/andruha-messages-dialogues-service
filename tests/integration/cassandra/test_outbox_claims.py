@@ -8,7 +8,7 @@ from app.domain.aggregates.message import Message
 from app.domain.value_objects.client_message_id import ClientMessageId
 from app.domain.value_objects.message_content import MessageContent
 from app.domain.value_objects.message_position import MessagePosition
-from app.infrastructure.persistence.cassandra.outbox import CassandraOutbox
+from app.infrastructure.persistence.cassandra.recovery.outbox import CassandraOutbox
 
 
 @pytest.mark.asyncio

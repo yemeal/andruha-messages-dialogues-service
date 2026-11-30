@@ -19,6 +19,7 @@ from app.application.ports.persistence.models import (
 from app.application.ports.persistence.repositories.group_commands import (
     GroupMembershipRepositoryProtocol,
 )
+from app.application.ports.projections.dialogues import DialogProjectionsProtocol
 
 
 class AddGroupMemberHandler:
@@ -28,6 +29,7 @@ class AddGroupMemberHandler:
         registered_users: RegisteredUsersProtocol,
         clock: Callable[[], datetime],
         *,
+        projections: DialogProjectionsProtocol | None = None,
         max_attempts: int = MAX_GROUP_COMMAND_ATTEMPTS,
     ) -> None:
         if max_attempts < 1:
@@ -35,9 +37,21 @@ class AddGroupMemberHandler:
         self._groups = groups
         self._registered_users = registered_users
         self._clock = clock
+        self._projections = projections
         self._max_attempts = max_attempts
 
     async def __call__(self, command: AddGroupMemberCommand) -> GroupDialogDTO:
+        result = await self._accept(command)
+        if self._projections is not None:
+            current = await self._groups.get_by_id(command.dialog_id)
+            if current is None:
+                raise DialogNotFoundError(command.dialog_id)
+            current.dialog.require_can_read(command.actor_id)
+            if command.user_id in current.dialog:
+                await self._projections.ensure_for_user(command.user_id, current.dialog)
+        return result
+
+    async def _accept(self, command: AddGroupMemberCommand) -> GroupDialogDTO:
         intent = GroupMembershipIntent(
             dialog_id=command.dialog_id,
             actor_id=command.actor_id,
@@ -48,6 +62,7 @@ class AddGroupMemberHandler:
             snapshot = await self._groups.get_by_id(command.dialog_id)
             if snapshot is None:
                 raise DialogNotFoundError(command.dialog_id)
+            snapshot.dialog.require_can_read(command.actor_id)
             try:
                 accepted = await self._groups.get_membership_result(
                     command.dialog_id, command.command_id, at_revision=snapshot.revision

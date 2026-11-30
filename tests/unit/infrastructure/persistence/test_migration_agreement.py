@@ -4,7 +4,7 @@ from uuid import uuid7
 
 import pytest
 
-from app.infrastructure.persistence.cassandra.migrations import (
+from app.infrastructure.persistence.cassandra.schema.runner import (
     MigrationSession,
     SchemaAgreementError,
 )

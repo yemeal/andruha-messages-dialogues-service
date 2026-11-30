@@ -1,26 +1,41 @@
 from collections.abc import Callable
 from datetime import datetime
 from typing import Literal
-from uuid import UUID, uuid7
+from uuid import UUID, uuid5, uuid7
 
 from app.application.events.models import (
     AttachmentSnapshotDTO,
     EventEnvelope,
+    GroupReceiptWatermarkAdvancedPayload,
+    MessageChangePayload,
     MessageCreatedPayload,
     MessagePersistedPayload,
     MessageRejectedPayload,
     MessageSnapshotDTO,
+    ReceiptCheckpointPayload,
     ReceiptWatermarkAdvancedPayload,
 )
 from app.application.ports.dto.outbox import OutboxKind, OutboxMessage, OutboxStatus
 from app.domain.aggregates.message import Message
+from app.domain.aggregates.receipt_watermark import ReceiptWatermark
 from app.domain.clock import utc_now
 
 
+def message_event_for_recipient(
+    template: OutboxMessage, user_id: UUID
+) -> OutboxMessage:
+    event_id = uuid5(template.id, str(user_id))
+    payload = template.payload | {
+        "eventId": str(event_id),
+        "payload": template.payload["payload"] | {"targetUserId": str(user_id)},
+    }
+    return template.model_copy(
+        update={"id": event_id, "key": str(user_id), "payload": payload}
+    )
+
+
 class EventFactory:
-    """
-    Фабрика интеграционных Outbox-событий по межсервисным контрактам Andruha.
-    """
+    """Формирует события для исходящей очереди по межсервисным контрактам Andruha."""
 
     def __init__(
         self,
@@ -129,6 +144,40 @@ class EventFactory:
             )
         return tuple(events)
 
+    def create_message_change(
+        self, *, message: Message, target_user_id: UUID, correlation_id: UUID
+    ) -> OutboxMessage:
+        occurred_at = message.updated_at
+        if occurred_at is None:
+            raise ValueError("Message change requires an update timestamp")
+        event_type = "message.deleted.v1" if message.is_deleted else "message.edited.v1"
+        envelope = EventEnvelope(
+            event_id=self._ids(),
+            event_type=event_type,
+            schema_version=1,
+            occurred_at=occurred_at,
+            producer=self._producer,
+            correlation_id=correlation_id,
+            payload=MessageChangePayload(
+                target_user_id=target_user_id,
+                dialog_id=message.dialog_id,
+                message_id=message.id,
+                position=message.position.value,
+                version=message.version,
+                is_deleted=message.is_deleted,
+            ),
+        )
+        return OutboxMessage(
+            id=envelope.event_id,
+            kind=OutboxKind.EVENT,
+            topic=self._topic,
+            key=str(target_user_id),
+            type=event_type,
+            payload=envelope.model_dump(mode="json", by_alias=True),
+            created_at=occurred_at,
+            available_at=occurred_at,
+        )
+
     def create_receipt_watermark_advanced(
         self,
         *,
@@ -171,6 +220,49 @@ class EventFactory:
             status=OutboxStatus.PENDING,
             created_at=now,
             available_at=now,
+        )
+
+    def create_group_receipt_watermark_advanced(
+        self, watermark: ReceiptWatermark, *, correlation_id: UUID
+    ) -> OutboxMessage:
+        delivered = watermark.delivered_through
+        if delivered is None:
+            raise ValueError("An advanced receipt must include delivery")
+        read = watermark.read_through
+        occurred_at = watermark.updated_at or self._clock()
+        payload = GroupReceiptWatermarkAdvancedPayload(
+            target_user_id=watermark.user_id,
+            reader_id=watermark.user_id,
+            dialog_id=watermark.dialog_id,
+            status_version=watermark.version,
+            delivered_through=ReceiptCheckpointPayload(
+                message_id=delivered.message_id, position=delivered.position.value
+            ),
+            read_through=ReceiptCheckpointPayload(
+                message_id=read.message_id, position=read.position.value
+            )
+            if read is not None
+            else None,
+        )
+        envelope = EventEnvelope(
+            event_id=self._ids(),
+            event_type="receipt.watermark_advanced.v2",
+            schema_version=2,
+            occurred_at=occurred_at,
+            producer=self._producer,
+            correlation_id=correlation_id,
+            payload=payload,
+        )
+        return OutboxMessage(
+            id=envelope.event_id,
+            kind=OutboxKind.EVENT,
+            topic=self._topic,
+            key=str(payload.target_user_id),
+            type=envelope.event_type,
+            payload=envelope.model_dump(mode="json", by_alias=True),
+            status=OutboxStatus.PENDING,
+            created_at=occurred_at,
+            available_at=occurred_at,
         )
 
     def create_message_rejected(

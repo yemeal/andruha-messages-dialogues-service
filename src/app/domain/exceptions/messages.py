@@ -30,6 +30,14 @@ class NotMessageAuthorError(DomainError):
     default_message: ClassVar[str] = "Only the message author can edit its text"
 
 
+class MessageDeletionForbiddenError(DomainError):
+    default_message: ClassVar[str] = "Only the author or current group owner can delete"
+
+
+class MessageDeletedError(DomainError):
+    default_message: ClassVar[str] = "The message has been deleted"
+
+
 class InvalidMessageEditMetadataError(DomainError):
     """Версия сообщения и наличие времени редактирования должны согласовываться."""
 

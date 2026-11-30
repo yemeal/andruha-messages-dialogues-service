@@ -1,11 +1,20 @@
-"""Versioned text messaging API; the actor always comes from the verified JWT."""
+"""HTTP API диалогов и сообщений с идентификацией пользователя по проверенному JWT."""
 
 from datetime import datetime
-from typing import Annotated, Self
+from typing import Annotated, Literal, Self
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
-from pydantic import BaseModel, ConfigDict, Field
+from fastapi import (
+    APIRouter,
+    Body,
+    Depends,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+)
+from pydantic import UUID7, BaseModel, ConfigDict, Field
 from pydantic.alias_generators import to_camel
 
 from app.application.commands.dialogues.create_direct.command import (
@@ -14,18 +23,59 @@ from app.application.commands.dialogues.create_direct.command import (
 from app.application.commands.dialogues.create_saved.command import (
     CreateSavedDialogCommand,
 )
-from app.application.commands.dialogues.send_direct_message.command import (
-    SendDirectMessageCommand,
+from app.application.commands.groups.add_member.command import AddGroupMemberCommand
+from app.application.commands.groups.advance_receipt.command import ReceiptKind
+from app.application.commands.groups.create_group.command import (
+    CreateGroupDialogCommand,
 )
-from app.application.commands.dialogues.send_saved_message.command import (
-    SendSavedMessageCommand,
+from app.application.commands.groups.edit_message.command import EditMessageTextCommand
+from app.application.commands.groups.leave_group.command import LeaveGroupCommand
+from app.application.commands.groups.remove_member.command import (
+    RemoveGroupMemberCommand,
 )
-from app.application.dto.messages import MessageDTO
-from app.application.dto.reading import DialogSummary
-from app.domain.aggregates.direct_dialog import DirectDialog
-from app.domain.limits import MAX_MESSAGE_TEXT_LENGTH
+from app.application.commands.groups.rename import RenameGroupDialogCommand
+from app.application.commands.groups.transfer_ownership import (
+    TransferGroupOwnershipCommand,
+)
+from app.application.commands.messaging.advance_receipt_facade import (
+    AdvanceReceiptFacadeCommand,
+)
+from app.application.commands.messaging.delete_message.command import (
+    DeleteMessageCommand,
+)
+from app.application.commands.messaging.send_message_facade import (
+    SendMessageFacadeCommand,
+)
+from app.application.dto.dialogues import DialogSummary
+from app.application.dto.groups import GroupDialogDTO
+from app.application.dto.messages import (
+    MessageDTO,
+    MessageSnapshotDTO,
+    MessageTombstoneDTO,
+)
+from app.application.dto.receipts import ReceiptCheckpointDTO, ReceiptWatermarkDTO
+from app.application.exceptions.dependencies import StorageUnavailableError
+from app.application.queries.dialogues.get_dialog_by_id.query import GetDialogByIdQuery
+from app.application.queries.dialogues.get_dialog_list.query import GetDialogListQuery
+from app.application.queries.dialogues.get_message_by_id.query import (
+    GetMessageByIdQuery,
+)
+from app.application.queries.dialogues.get_message_history.query import (
+    GetMessageHistoryQuery,
+)
+from app.application.queries.dialogues.get_message_readers.query import (
+    GetMessageReadersQuery,
+)
+from app.application.queries.dialogues.get_sync_events.query import GetSyncEventsQuery
+from app.application.queries.groups.get_group_by_id.query import GetGroupByIdQuery
+from app.application.queries.limits import MAX_PAGE_SIZE
+from app.domain.limits import (
+    MAX_GROUP_MEMBERS,
+    MAX_GROUP_TITLE_LENGTH,
+    MAX_MESSAGE_TEXT_LENGTH,
+)
+from app.domain.policies.message_delivery import MessageDeliveryStatus
 from app.infrastructure.bootstrap.messaging import MessagingRuntime
-from app.infrastructure.persistence.cassandra.limits import MAX_PAGE_SIZE
 from app.infrastructure.security.access_tokens import InvalidAccessTokenError
 
 router = APIRouter(prefix="/api/v1/dialogues", tags=["dialogues"])
@@ -41,9 +91,109 @@ class CreateDirectRequest(HTTPModel):
     peer_id: UUID
 
 
+class CreateGroupRequest(HTTPModel):
+    title: str
+    initial_member_ids: tuple[UUID, ...] = Field(
+        default=(), max_length=MAX_GROUP_MEMBERS
+    )
+
+
+class AddMemberRequest(HTTPModel):
+    user_id: UUID
+
+
+class RenameGroupRequest(HTTPModel):
+    title: str = Field(min_length=1, max_length=MAX_GROUP_TITLE_LENGTH)
+
+
+class TransferOwnershipRequest(HTTPModel):
+    new_owner_id: UUID
+
+
+class GroupResponse(HTTPModel):
+    dialog_id: UUID
+    kind: Literal["GROUP"]
+    title: str
+    owner_id: UUID
+    participant_ids: tuple[UUID, ...]
+    version: int
+    avatar_object_id: UUID | None
+    created_at: datetime
+
+    @classmethod
+    def from_dto(cls, group: GroupDialogDTO) -> Self:
+        return cls(
+            dialog_id=group.id,
+            kind="GROUP",
+            title=group.title,
+            owner_id=group.owner_id,
+            participant_ids=group.members,
+            version=group.version,
+            avatar_object_id=group.avatar_object_id,
+            created_at=group.created_at,
+        )
+
+
 class SendTextRequest(HTTPModel):
     client_message_id: UUID
     text: str = Field(min_length=1, max_length=MAX_MESSAGE_TEXT_LENGTH)
+
+
+class EditTextRequest(HTTPModel):
+    text: str | None = Field(max_length=MAX_MESSAGE_TEXT_LENGTH)
+
+
+class AdvanceReceiptRequest(HTTPModel):
+    kind: ReceiptKind
+    through_message_id: UUID
+
+
+class ReceiptCheckpointResponse(HTTPModel):
+    message_id: UUID
+    position: int
+
+    @classmethod
+    def from_dto(cls, value: ReceiptCheckpointDTO | None) -> Self | None:
+        if value is None:
+            return None
+        return cls(message_id=value.message_id, position=value.position)
+
+
+class ReceiptWatermarkResponse(HTTPModel):
+    watermark_id: UUID
+    dialog_id: UUID
+    reader_id: UUID
+    status_version: int
+    delivered_through: ReceiptCheckpointResponse | None
+    read_through: ReceiptCheckpointResponse | None
+
+    @classmethod
+    def from_dto(cls, value: ReceiptWatermarkDTO) -> Self:
+        return cls(
+            watermark_id=value.id,
+            dialog_id=value.dialog_id,
+            reader_id=value.user_id,
+            status_version=value.version,
+            delivered_through=ReceiptCheckpointResponse.from_dto(
+                value.delivered_through
+            ),
+            read_through=ReceiptCheckpointResponse.from_dto(value.read_through),
+        )
+
+
+class AdvanceReceiptResponse(HTTPModel):
+    watermark: ReceiptWatermarkResponse
+    changed: bool
+
+
+class MessageReaderResponse(HTTPModel):
+    reader_id: UUID
+    status_version: int
+
+
+class MessageReadersResponse(HTTPModel):
+    items: tuple[MessageReaderResponse, ...]
+    next_cursor: str | None
 
 
 class MessageResponse(HTTPModel):
@@ -58,9 +208,14 @@ class MessageResponse(HTTPModel):
     sent_at: datetime
     edited_at: datetime | None
     is_edited: bool
+    delivery_status: MessageDeliveryStatus | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @classmethod
-    def from_dto(cls, message: MessageDTO) -> Self:
+    def from_dto(
+        cls, message: MessageDTO, delivery_status: MessageDeliveryStatus | None = None
+    ) -> Self:
         return cls(
             message_id=message.id,
             dialog_id=message.dialog_id,
@@ -73,7 +228,43 @@ class MessageResponse(HTTPModel):
             sent_at=message.created_at,
             edited_at=message.edited_at,
             is_edited=message.is_edited,
+            delivery_status=delivery_status,
         )
+
+
+class TombstoneResponse(HTTPModel):
+    message_id: UUID
+    dialog_id: UUID
+    position: int
+    version: int
+    is_deleted: Literal[True] = True
+
+    @classmethod
+    def from_dto(cls, message: MessageTombstoneDTO) -> Self:
+        return cls(
+            message_id=message.id,
+            dialog_id=message.dialog_id,
+            position=message.position,
+            version=message.version,
+        )
+
+
+type MessageSnapshotResponse = MessageResponse | TombstoneResponse
+MessageView = Annotated[Literal["v1", "tombstones-v1"], Query(alias="messageView")]
+
+
+def message_response(
+    message: MessageSnapshotDTO,
+    view: MessageView,
+    delivery_status: MessageDeliveryStatus | None = None,
+) -> MessageSnapshotResponse:
+    if isinstance(message, MessageTombstoneDTO):
+        if view == "tombstones-v1":
+            return TombstoneResponse.from_dto(message)
+        if message.legacy_message is None:
+            raise StorageUnavailableError("Deleted message metadata is unavailable")
+        return MessageResponse.from_dto(message.legacy_message)
+    return MessageResponse.from_dto(message, delivery_status)
 
 
 class DialogResponse(HTTPModel):
@@ -82,20 +273,34 @@ class DialogResponse(HTTPModel):
     participant_ids: tuple[UUID, ...]
     created_at: datetime
     last_position: int
-    last_message: MessageResponse | None = Field(default=None)
+    last_message: MessageSnapshotResponse | None = Field(default=None)
 
     @classmethod
-    def from_dto(cls, dialog: DialogSummary) -> Self:
+    def from_dto(cls, dialog: DialogSummary, message_view: MessageView = "v1") -> Self:
         return cls(
             dialog_id=dialog.id,
             kind=dialog.kind,
             participant_ids=dialog.participant_ids,
             created_at=dialog.created_at,
             last_position=dialog.last_position,
-            last_message=MessageResponse.from_dto(dialog.last_message)
+            last_message=message_response(dialog.last_message, message_view)
             if dialog.last_message
             else None,
         )
+
+
+class MemberProfileResponse(HTTPModel):
+    user_id: UUID
+    display_name: str
+    avatar_key: str | None
+
+
+class GroupCardResponse(DialogResponse):
+    group: GroupResponse
+
+
+class GroupDetailResponse(GroupCardResponse):
+    profiles: tuple[MemberProfileResponse, ...]
 
 
 class CreatedResponse(HTTPModel):
@@ -104,16 +309,16 @@ class CreatedResponse(HTTPModel):
 
 
 class SentResponse(HTTPModel):
-    message: MessageResponse
+    message: MessageSnapshotResponse
 
 
 class HistoryResponse(HTTPModel):
-    items: tuple[MessageResponse, ...]
+    items: tuple[MessageSnapshotResponse, ...]
     next_cursor: str | None
 
 
 class DialogsResponse(HTTPModel):
-    items: tuple[DialogResponse, ...]
+    items: tuple[GroupCardResponse | DialogResponse, ...]
     next_cursor: str | None
 
 
@@ -122,7 +327,10 @@ class SyncResponseEntry(HTTPModel):
     event_id: UUID
     type: str
     dialog_id: UUID
-    message: MessageResponse | None
+    message: MessageSnapshotResponse | None
+    receipt: ReceiptWatermarkResponse | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class SyncResponse(HTTPModel):
@@ -159,31 +367,162 @@ def get_actor(
 Actor = Annotated[UUID, Depends(get_actor)]
 Limit = Annotated[int, Query(ge=1, le=MAX_PAGE_SIZE)]
 Cursor = Annotated[str | None, Query(max_length=2048)]
+View = Literal["v1", "groups-v1"]
+ReceiptView = Annotated[Literal["watermarks-v1"] | None, Query(alias="receiptView")]
+
+
+@router.post("/groups", response_model=GroupResponse)
+async def create_group(
+    body: CreateGroupRequest,
+    actor: Actor,
+    runtime: Runtime,
+    idempotency_key: Annotated[UUID7, Header(alias="Idempotency-Key")],
+) -> GroupResponse:
+    await runtime.create_group(
+        CreateGroupDialogCommand(
+            command_id=idempotency_key,
+            actor_id=actor,
+            title=body.title,
+            initial_member_ids=body.initial_member_ids,
+        )
+    )
+    return await current_group(runtime, actor, idempotency_key)
+
+
+@router.post("/{dialog_id}/members", response_model=GroupResponse)
+async def add_member(
+    dialog_id: UUID,
+    body: AddMemberRequest,
+    actor: Actor,
+    runtime: Runtime,
+    idempotency_key: Annotated[UUID7, Header(alias="Idempotency-Key")],
+) -> GroupResponse:
+    await runtime.add_group_member(
+        AddGroupMemberCommand(
+            command_id=idempotency_key,
+            actor_id=actor,
+            dialog_id=dialog_id,
+            user_id=body.user_id,
+        )
+    )
+    return await current_group(runtime, actor, dialog_id)
+
+
+@router.delete(
+    "/{dialog_id}/members/{user_id}", status_code=204, response_class=Response
+)
+async def remove_member(
+    dialog_id: UUID,
+    user_id: UUID,
+    actor: Actor,
+    runtime: Runtime,
+    idempotency_key: Annotated[UUID7, Header(alias="Idempotency-Key")],
+) -> Response:
+    await runtime.remove_group_member(
+        RemoveGroupMemberCommand(
+            dialog_id=dialog_id,
+            user_id=user_id,
+            actor_id=actor,
+            command_id=idempotency_key,
+        )
+    )
+    return Response(status_code=204)
+
+
+@router.post("/{dialog_id}/leave", status_code=204, response_class=Response)
+async def leave_group(
+    dialog_id: UUID,
+    actor: Actor,
+    runtime: Runtime,
+    idempotency_key: Annotated[UUID7, Header(alias="Idempotency-Key")],
+    body: Annotated[None, Body()] = None,
+) -> Response:
+    await runtime.leave_group(
+        LeaveGroupCommand(
+            dialog_id=dialog_id, actor_id=actor, command_id=idempotency_key
+        )
+    )
+    return Response(status_code=204)
+
+
+@router.patch("/{dialog_id}/group", response_model=GroupResponse)
+async def rename_group(
+    dialog_id: UUID,
+    body: RenameGroupRequest,
+    actor: Actor,
+    runtime: Runtime,
+    idempotency_key: Annotated[UUID7, Header(alias="Idempotency-Key")],
+) -> GroupResponse:
+    await runtime.rename_group(
+        RenameGroupDialogCommand(
+            command_id=idempotency_key,
+            actor_id=actor,
+            dialog_id=dialog_id,
+            new_title=body.title,
+        )
+    )
+    return await current_group(runtime, actor, dialog_id)
+
+
+@router.post("/{dialog_id}/ownership", response_model=GroupResponse)
+async def transfer_ownership(
+    dialog_id: UUID,
+    body: TransferOwnershipRequest,
+    actor: Actor,
+    runtime: Runtime,
+    idempotency_key: Annotated[UUID7, Header(alias="Idempotency-Key")],
+) -> GroupResponse:
+    await runtime.transfer_ownership(
+        TransferGroupOwnershipCommand(
+            command_id=idempotency_key,
+            actor_id=actor,
+            dialog_id=dialog_id,
+            new_owner_id=body.new_owner_id,
+        )
+    )
+    return await current_group(runtime, actor, dialog_id)
+
+
+async def current_group(
+    runtime: MessagingRuntime, actor: UUID, dialog_id: UUID
+) -> GroupResponse:
+    group = await runtime.get_group_by_id(
+        GetGroupByIdQuery(actor_id=actor, dialog_id=dialog_id)
+    )
+    return GroupResponse.from_dto(group)
 
 
 @router.post("/direct", response_model=CreatedResponse)
 async def create_direct(
-    body: CreateDirectRequest, actor: Actor, runtime: Runtime, response: Response
+    body: CreateDirectRequest,
+    actor: Actor,
+    runtime: Runtime,
+    response: Response,
+    message_view: MessageView = "v1",
 ) -> CreatedResponse:
     result = await runtime.create_direct(
         CreateDirectDialogCommand(actor_id=actor, peer_id=body.peer_id)
     )
     response.status_code = 201 if result.created else 200
-    dialog = await runtime.queries.detail(actor, result.dialog.id)
+    dialog = await runtime.get_dialog_by_id(
+        GetDialogByIdQuery(actor_id=actor, dialog_id=result.dialog.id)
+    )
     return CreatedResponse(
-        dialog=DialogResponse.from_dto(dialog), created=result.created
+        dialog=DialogResponse.from_dto(dialog, message_view), created=result.created
     )
 
 
 @router.post("/saved", response_model=CreatedResponse)
 async def create_saved(
-    actor: Actor, runtime: Runtime, response: Response
+    actor: Actor, runtime: Runtime, response: Response, message_view: MessageView = "v1"
 ) -> CreatedResponse:
     result = await runtime.create_saved(CreateSavedDialogCommand(actor_id=actor))
     response.status_code = 201 if result.created else 200
-    dialog = await runtime.queries.detail(actor, result.dialog.id)
+    dialog = await runtime.get_dialog_by_id(
+        GetDialogByIdQuery(actor_id=actor, dialog_id=result.dialog.id)
+    )
     return CreatedResponse(
-        dialog=DialogResponse.from_dto(dialog), created=result.created
+        dialog=DialogResponse.from_dto(dialog, message_view), created=result.created
     )
 
 
@@ -194,20 +533,26 @@ async def sync(
     response: Response,
     cursor: Cursor = None,
     limit: Limit = 50,
+    view: View = "v1",
+    message_view: MessageView = "v1",
+    receipt_view: ReceiptView = None,
 ) -> SyncResponse:
     response.headers["Cache-Control"] = "no-store"
-    decoded = (
-        runtime.cursors.decode(cursor, actor, "sync:sequence:asc") if cursor else None
+    scope = "sync:sequence:asc" if view == "v1" else "sync:sequence:asc:groups-v1"
+    if receipt_view is not None:
+        scope += f":{receipt_view}"
+    decoded = runtime.cursors.decode(cursor, actor, scope) if cursor else None
+    batch = await runtime.get_sync_events(
+        GetSyncEventsQuery(
+            actor_id=actor,
+            after=decoded.after if decoded else 0,
+            through=decoded.through if decoded else None,
+            limit=limit,
+            include_groups=view == "groups-v1",
+            include_receipts=receipt_view is not None,
+        )
     )
-    batch = await runtime.views.sync(
-        actor,
-        after=decoded.after if decoded else 0,
-        through=decoded.through if decoded else None,
-        limit=limit,
-    )
-    after = (
-        batch.items[-1].sequence if batch.items else (decoded.after if decoded else 0)
-    )
+    after = batch.scanned_through
     more = after < batch.through
     return SyncResponse(
         items=tuple(
@@ -216,15 +561,18 @@ async def sync(
                 event_id=item.event_id,
                 type=item.type,
                 dialog_id=item.dialog_id,
-                message=MessageResponse.from_dto(item.message)
+                message=message_response(item.message, message_view)
                 if item.message
+                else None,
+                receipt=ReceiptWatermarkResponse.from_dto(item.receipt)
+                if item.receipt is not None
                 else None,
             )
             for item in batch.items
         ),
         cursor=runtime.cursors.encode(
             actor,
-            "sync:sequence:asc",
+            scope,
             after=after,
             through=batch.through if more else None,
         ),
@@ -234,58 +582,121 @@ async def sync(
 
 @router.get("/", response_model=DialogsResponse)
 async def dialogs(
-    actor: Actor, runtime: Runtime, cursor: Cursor = None, limit: Limit = 50
+    actor: Actor,
+    runtime: Runtime,
+    response: Response,
+    cursor: Cursor = None,
+    limit: Limit = 50,
+    view: View = "v1",
+    message_view: MessageView = "v1",
 ) -> DialogsResponse:
-    decoded = (
-        runtime.cursors.decode(cursor, actor, "dialogs:created:asc") if cursor else None
-    )
-    batch = await runtime.views.dialogs(
-        actor,
-        after=decoded.after if decoded else 0,
-        through=decoded.through if decoded else None,
-        limit=limit,
+    response.headers["Cache-Control"] = "private, no-store"
+    scope = "dialogs:created:asc" if view == "v1" else "dialogs:created:asc:groups-v1"
+    decoded = runtime.cursors.decode(cursor, actor, scope) if cursor else None
+    batch = await runtime.get_dialog_list(
+        GetDialogListQuery(
+            actor_id=actor,
+            after=decoded.after if decoded else 0,
+            through=decoded.through if decoded else None,
+            limit=limit,
+            include_groups=view == "groups-v1",
+        )
     )
     more = batch.through < batch.upper
+    items: list[GroupCardResponse | DialogResponse] = []
+    for item in batch.items:
+        card = DialogResponse.from_dto(item, message_view)
+        if item.group is not None:
+            items.append(
+                GroupCardResponse(
+                    **card.model_dump(), group=GroupResponse.from_dto(item.group)
+                )
+            )
+        else:
+            items.append(card)
     return DialogsResponse(
-        items=tuple(DialogResponse.from_dto(item) for item in batch.items),
+        items=tuple(items),
         next_cursor=runtime.cursors.encode(
-            actor, "dialogs:created:asc", after=batch.through, through=batch.upper
+            actor, scope, after=batch.through, through=batch.upper
         )
         if more
         else None,
     )
 
 
-@router.get("/{dialog_id}", response_model=DialogResponse)
-async def dialog(dialog_id: UUID, actor: Actor, runtime: Runtime) -> DialogResponse:
-    value = await runtime.queries.detail(actor, dialog_id)
-    return DialogResponse.from_dto(value)
+@router.get("/{dialog_id}", response_model=GroupDetailResponse | DialogResponse)
+async def dialog(
+    dialog_id: UUID,
+    actor: Actor,
+    runtime: Runtime,
+    response: Response,
+    authorization: Annotated[str | None, Header()] = None,
+    view: View = "v1",
+    message_view: MessageView = "v1",
+) -> DialogResponse:
+    response.headers["Cache-Control"] = "private, no-store"
+    detail = await runtime.get_dialog_by_id.detail(
+        GetDialogByIdQuery(actor_id=actor, dialog_id=dialog_id),
+        viewer_credential=authorization if view == "groups-v1" else None,
+    )
+    value = detail.dialog
+    card = DialogResponse.from_dto(value, message_view)
+    if view == "groups-v1" and value.group is not None:
+        group = GroupResponse.from_dto(value.group)
+        return GroupDetailResponse(
+            **card.model_dump(),
+            group=group,
+            profiles=tuple(
+                MemberProfileResponse.model_validate(profile, from_attributes=True)
+                for profile in detail.profiles
+                if profile.user_id in group.participant_ids
+            ),
+        )
+    return card
 
 
 @router.post("/{dialog_id}/messages", response_model=SentResponse)
 async def send(
-    dialog_id: UUID, body: SendTextRequest, actor: Actor, runtime: Runtime
+    dialog_id: UUID,
+    body: SendTextRequest,
+    actor: Actor,
+    runtime: Runtime,
+    response: Response,
+    message_view: MessageView = "v1",
 ) -> SentResponse:
-    value = await runtime.queries.require_dialog(actor, dialog_id)
-    if isinstance(value, DirectDialog):
-        result = await runtime.send_direct(
-            SendDirectMessageCommand(
-                dialog_id=dialog_id,
-                actor_id=actor,
-                client_message_id=body.client_message_id,
-                text=body.text,
-            )
+    response.headers["Cache-Control"] = "private, no-store"
+    result = await runtime.send_message(
+        SendMessageFacadeCommand(
+            dialog_id=dialog_id,
+            actor_id=actor,
+            client_message_id=body.client_message_id,
+            text=body.text,
         )
-    else:
-        result = await runtime.send_saved(
-            SendSavedMessageCommand(
-                dialog_id=dialog_id,
-                actor_id=actor,
-                client_message_id=body.client_message_id,
-                text=body.text,
-            )
+    )
+    return SentResponse(message=message_response(result.message, message_view))
+
+
+@router.post("/{dialog_id}/receipts", response_model=AdvanceReceiptResponse)
+async def advance_receipt(
+    dialog_id: UUID,
+    body: AdvanceReceiptRequest,
+    actor: Actor,
+    runtime: Runtime,
+    response: Response,
+) -> AdvanceReceiptResponse:
+    response.headers["Cache-Control"] = "private, no-store"
+    result = await runtime.advance_receipt(
+        AdvanceReceiptFacadeCommand(
+            actor_id=actor,
+            dialog_id=dialog_id,
+            kind=body.kind,
+            through_message_id=body.through_message_id,
         )
-    return SentResponse(message=MessageResponse.from_dto(result.message))
+    )
+    return AdvanceReceiptResponse(
+        watermark=ReceiptWatermarkResponse.from_dto(result.watermark),
+        changed=result.changed,
+    )
 
 
 @router.get("/{dialog_id}/messages", response_model=HistoryResponse)
@@ -293,31 +704,147 @@ async def history(
     dialog_id: UUID,
     actor: Actor,
     runtime: Runtime,
+    response: Response,
     cursor: Cursor = None,
     limit: Limit = 50,
+    message_view: MessageView = "v1",
+    receipt_view: ReceiptView = None,
 ) -> HistoryResponse:
+    response.headers["Cache-Control"] = "private, no-store"
     scope = f"history:{dialog_id}:position:asc"
     decoded = runtime.cursors.decode(cursor, actor, scope) if cursor else None
-    items, upper = await runtime.queries.history(
-        actor,
-        dialog_id,
-        after=decoded.after if decoded else 0,
-        through=decoded.through if decoded else None,
-        limit=limit,
+    page = await runtime.get_message_history(
+        GetMessageHistoryQuery(
+            actor_id=actor,
+            dialog_id=dialog_id,
+            after=decoded.after if decoded else 0,
+            through=decoded.through if decoded else None,
+            limit=limit,
+            include_receipts=receipt_view is not None,
+        )
     )
-    after = items[-1].position if items else (decoded.after if decoded else 0)
+    after = page.items[-1].position if page.items else (decoded.after if decoded else 0)
     return HistoryResponse(
-        items=tuple(MessageResponse.from_dto(item) for item in items),
-        next_cursor=runtime.cursors.encode(actor, scope, after=after, through=upper)
-        if after < upper
+        items=tuple(
+            message_response(item, message_view, status)
+            for item, status in zip(
+                page.items,
+                page.delivery_statuses or (None,) * len(page.items),
+                strict=True,
+            )
+        ),
+        next_cursor=runtime.cursors.encode(
+            actor, scope, after=after, through=page.through
+        )
+        if after < page.through
         else None,
     )
 
 
-@router.get("/{dialog_id}/messages/{message_id}", response_model=MessageResponse)
+@router.patch(
+    "/{dialog_id}/messages/{message_id}", response_model=MessageSnapshotResponse
+)
+async def edit_message(
+    dialog_id: UUID,
+    message_id: UUID,
+    body: EditTextRequest,
+    actor: Actor,
+    runtime: Runtime,
+    response: Response,
+    idempotency_key: Annotated[UUID7, Header()],
+    if_match: Annotated[str, Header(pattern=r'^"[1-9][0-9]{0,18}"$')],
+) -> MessageSnapshotResponse:
+    response.headers["Cache-Control"] = "private, no-store"
+    edited = await runtime.edit_message(
+        EditMessageTextCommand(
+            dialog_id=dialog_id,
+            actor_id=actor,
+            message_id=message_id,
+            new_text=body.text,
+            command_id=idempotency_key,
+            expected_version=int(if_match[1:-1]),
+        )
+    )
+    return message_response(edited.message, "tombstones-v1")
+
+
+@router.delete("/{dialog_id}/messages/{message_id}", response_model=TombstoneResponse)
+async def delete_message(
+    dialog_id: UUID,
+    message_id: UUID,
+    actor: Actor,
+    runtime: Runtime,
+    response: Response,
+    idempotency_key: Annotated[UUID7, Header()],
+) -> TombstoneResponse:
+    response.headers["Cache-Control"] = "private, no-store"
+    deleted = await runtime.delete_message(
+        DeleteMessageCommand(
+            dialog_id=dialog_id,
+            message_id=message_id,
+            actor_id=actor,
+            command_id=idempotency_key,
+        )
+    )
+    return TombstoneResponse.from_dto(deleted)
+
+
+@router.get(
+    "/{dialog_id}/messages/{message_id}", response_model=MessageSnapshotResponse
+)
 async def message(
-    dialog_id: UUID, message_id: UUID, actor: Actor, runtime: Runtime
-) -> MessageResponse:
-    return MessageResponse.from_dto(
-        await runtime.queries.point(actor, dialog_id, message_id)
+    dialog_id: UUID,
+    message_id: UUID,
+    actor: Actor,
+    runtime: Runtime,
+    response: Response,
+    message_view: MessageView = "v1",
+) -> MessageSnapshotResponse:
+    response.headers["Cache-Control"] = "private, no-store"
+    return message_response(
+        await runtime.get_message_by_id(
+            GetMessageByIdQuery(
+                actor_id=actor, dialog_id=dialog_id, message_id=message_id
+            )
+        ),
+        message_view,
+    )
+
+
+@router.get(
+    "/{dialog_id}/messages/{message_id}/readers", response_model=MessageReadersResponse
+)
+async def message_readers(
+    dialog_id: UUID,
+    message_id: UUID,
+    actor: Actor,
+    runtime: Runtime,
+    response: Response,
+    cursor: Cursor = None,
+    limit: Limit = 50,
+) -> MessageReadersResponse:
+    response.headers["Cache-Control"] = "private, no-store"
+    scope = f"readers:{dialog_id}:{message_id}:reader-id:asc"
+    decoded = runtime.cursors.decode(cursor, actor, scope) if cursor else None
+    page = await runtime.get_message_readers(
+        GetMessageReadersQuery(
+            actor_id=actor,
+            dialog_id=dialog_id,
+            message_id=message_id,
+            after=UUID(int=decoded.after) if decoded else None,
+            limit=limit,
+        )
+    )
+    return MessageReadersResponse(
+        items=tuple(
+            MessageReaderResponse(
+                reader_id=item.reader_id, status_version=item.status_version
+            )
+            for item in page.items
+        ),
+        next_cursor=runtime.cursors.encode(
+            actor, scope, after=page.next_after.int, through=None
+        )
+        if page.next_after is not None
+        else None,
     )

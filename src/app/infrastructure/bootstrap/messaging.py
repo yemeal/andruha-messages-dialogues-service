@@ -1,6 +1,7 @@
-"""Business HTTP composition; persistence is always the real Cassandra adapter."""
+"""Собирает прикладные сценарии для HTTP и подключает адаптеры Cassandra."""
 
 import asyncio
+import random
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from uuid import UUID, uuid7
@@ -11,6 +12,9 @@ from cassandra.cluster import Session
 from cqltrack.config import Config
 from pydantic import BaseModel
 
+from app.application.commands.dialogues.advance_direct_receipt.handler import (
+    AdvanceDirectReceiptHandler,
+)
 from app.application.commands.dialogues.create_direct.handler import (
     CreateDirectDialogHandler,
 )
@@ -23,21 +27,81 @@ from app.application.commands.dialogues.send_direct_message.handler import (
 from app.application.commands.dialogues.send_saved_message.handler import (
     SendSavedMessageHandler,
 )
+from app.application.commands.groups.add_member.handler import AddGroupMemberHandler
+from app.application.commands.groups.advance_receipt.handler import (
+    AdvanceGroupReceiptHandler,
+)
+from app.application.commands.groups.create_group.handler import (
+    CreateGroupDialogHandler,
+)
+from app.application.commands.groups.edit_message.handler import EditMessageTextHandler
+from app.application.commands.groups.leave_group.handler import LeaveGroupHandler
+from app.application.commands.groups.remove_member.handler import (
+    RemoveGroupMemberHandler,
+)
+from app.application.commands.groups.rename import RenameGroupDialogHandler
+from app.application.commands.groups.send_message.handler import SendGroupMessageHandler
+from app.application.commands.groups.transfer_ownership import (
+    TransferGroupOwnershipHandler,
+)
+from app.application.commands.messaging.advance_receipt_facade import (
+    AdvanceReceiptFacadeHandler,
+)
+from app.application.commands.messaging.delete_message.handler import (
+    DeleteMessageHandler,
+)
+from app.application.commands.messaging.send_message_facade import (
+    SendMessageFacadeHandler,
+)
 from app.application.exceptions.dependencies import StorageUnavailableError
+from app.application.ports.identity.member_profiles import MemberProfilesProtocol
 from app.application.ports.identity.registered_users import RegisteredUsersProtocol
-from app.application.queries.messages import MessageQueries
+from app.application.queries.dialogues.get_dialog_by_id.handler import (
+    GetDialogByIdHandler,
+)
+from app.application.queries.dialogues.get_dialog_kind.handler import (
+    GetDialogKindHandler,
+)
+from app.application.queries.dialogues.get_dialog_list.handler import (
+    GetDialogListHandler,
+)
+from app.application.queries.dialogues.get_message_by_id.handler import (
+    GetMessageByIdHandler,
+)
+from app.application.queries.dialogues.get_message_history.handler import (
+    GetMessageHistoryHandler,
+)
+from app.application.queries.dialogues.get_message_readers.handler import (
+    GetMessageReadersHandler,
+)
+from app.application.queries.dialogues.get_sync_events.handler import (
+    GetSyncEventsHandler,
+)
+from app.application.queries.groups.get_group_by_id.handler import GetGroupByIdHandler
 from app.core.jwt import JWTSettings
 from app.core.messaging import MessagingSettings
 from app.domain.clock import utc_now
 from app.domain.value_objects.object_id import ObjectId
+from app.infrastructure.identity.member_profiles import HTTPMemberProfiles
 from app.infrastructure.identity.registered_users import HTTPRegisteredUsers
-from app.infrastructure.persistence.cassandra.async_session import AsyncCassandraSession
-from app.infrastructure.persistence.cassandra.connection import cassandra_connection
-from app.infrastructure.persistence.cassandra.dialogues import (
+from app.infrastructure.persistence.cassandra.driver.async_session import (
+    AsyncCassandraSession,
+)
+from app.infrastructure.persistence.cassandra.driver.connection import (
+    cassandra_connection,
+)
+from app.infrastructure.persistence.cassandra.limits import MAX_IDLE_REPAIR_SECONDS
+from app.infrastructure.persistence.cassandra.repositories.dialogues import (
     CassandraDirectDialogs,
     CassandraSavedDialogs,
 )
-from app.infrastructure.persistence.cassandra.messages import CassandraMessages
+from app.infrastructure.persistence.cassandra.repositories.messages import (
+    CassandraGroupSends,
+    CassandraMessages,
+)
+from app.infrastructure.persistence.cassandra.repositories.receipt_watermarks import (
+    CassandraReceiptWatermarks,
+)
 from app.infrastructure.security.access_tokens import AccessTokenVerifier
 from app.infrastructure.security.cursors import CursorCodec
 
@@ -54,6 +118,8 @@ REQUIRED_TABLES = frozenset(
         "user_projection_results",
         "user_sync",
         "user_dialogs",
+        "user_dialog_bucket_links",
+        "group_command_archive",
         "message_outbox",
     }
 )
@@ -81,6 +147,9 @@ class MessagingRuntime:
         identity: RegisteredUsersProtocol,
         verifier: AccessTokenVerifier,
         cursors: CursorCodec,
+        profiles: MemberProfilesProtocol | None = None,
+        *,
+        message_delete_enabled: bool = True,
     ) -> None:
         self.session = (
             session
@@ -100,15 +169,73 @@ class MessagingRuntime:
             self.saved, self.views, identity, utc_now, uuid7
         )
         attachments = TextOnlyAttachments()
+        self.groups = self.views.groups
+        self.edit_message = EditMessageTextHandler(self.messages.changes, utc_now)
+        self.delete_message = DeleteMessageHandler(
+            self.messages.changes, utc_now, enabled=message_delete_enabled
+        )
+        self.rename_group = RenameGroupDialogHandler(self.groups, utc_now)
+        self.transfer_ownership = TransferGroupOwnershipHandler(self.groups, utc_now)
+        self.leave_group = LeaveGroupHandler(
+            self.groups, utc_now, notifications=self.views
+        )
+        self.remove_group_member = RemoveGroupMemberHandler(
+            self.groups, utc_now, notifications=self.views
+        )
+        self.add_group_member = AddGroupMemberHandler(
+            self.groups, identity, utc_now, projections=self.views
+        )
+        self.create_group = CreateGroupDialogHandler(
+            self.groups,
+            self.views,
+            identity,
+            attachments,
+            utc_now,
+            complete_projection=self.groups.complete_creation_projection,
+        )
         self.send_direct = SendDirectMessageHandler(
             self.direct, self.messages, attachments, utc_now, uuid7
         )
         self.send_saved = SendSavedMessageHandler(
             self.saved, self.messages, attachments, utc_now, uuid7
         )
-        self.queries = MessageQueries(
-            self.direct, self.saved, self.messages, self.views
+        self.send_group = SendGroupMessageHandler(
+            CassandraGroupSends(self.messages), utc_now, uuid7, attachments
         )
+        self.send_message = SendMessageFacadeHandler(
+            self.groups, self.send_direct, self.send_group, self.send_saved
+        )
+        self.get_dialog_kind = GetDialogKindHandler(
+            self.direct, self.saved, self.groups
+        )
+        self.advance_receipt = AdvanceReceiptFacadeHandler(
+            self.groups,
+            AdvanceDirectReceiptHandler(
+                self.direct,
+                self.messages,
+                self.messages.direct_receipts,
+                utc_now,
+                uuid7,
+            ),
+            AdvanceGroupReceiptHandler(self.messages.group_receipts, utc_now, uuid7),
+            dialog_access=self.get_dialog_kind,
+        )
+        self.get_dialog_by_id = GetDialogByIdHandler(
+            self.get_dialog_kind, self.views, profiles
+        )
+        self.get_group_by_id = GetGroupByIdHandler(self.groups)
+        self.get_message_by_id = GetMessageByIdHandler(
+            self.get_dialog_kind, self.messages
+        )
+        receipt_reads = CassandraReceiptWatermarks(self.session)
+        self.get_message_readers = GetMessageReadersHandler(
+            self.get_dialog_kind, self.messages, receipt_reads
+        )
+        self.get_message_history = GetMessageHistoryHandler(
+            self.get_dialog_kind, self.messages, receipt_reads
+        )
+        self.get_dialog_list = GetDialogListHandler(self.views)
+        self.get_sync_events = GetSyncEventsHandler(self.views)
 
     async def validate_schema(self) -> None:
         page = await self.session.execute(
@@ -135,12 +262,19 @@ class MessagingRuntime:
             return False
 
     async def repair_loop(self, interval: float) -> None:
+        delay = interval
         while True:
             try:
-                await self.messages.repair_pending(limit=32)
+                repaired = await self.messages.repair_pending(limit=32)
             except StorageUnavailableError:
+                repaired = 0
                 logger.warning("message recovery unavailable")
-            await asyncio.sleep(interval)
+            delay = (
+                interval
+                if repaired
+                else min(delay * 2, max(interval, MAX_IDLE_REPAIR_SECONDS))
+            )
+            await asyncio.sleep(random.uniform(delay * 0.75, delay))
 
 
 @asynccontextmanager
@@ -160,12 +294,17 @@ async def messaging_runtime(
         httpx2.AsyncClient(
             base_url=settings.identity_url, timeout=3, trust_env=False
         ) as client,
+        httpx2.AsyncClient(
+            base_url=settings.profile_url, timeout=2, trust_env=False
+        ) as profile_client,
     ):
         runtime = MessagingRuntime(
             session,
             HTTPRegisteredUsers(client, service_token=credential),
             verifier,
             cursors,
+            HTTPMemberProfiles(profile_client),
+            message_delete_enabled=settings.message_delete_enabled,
         )
         await runtime.validate_schema()
         task = asyncio.create_task(

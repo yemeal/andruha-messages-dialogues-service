@@ -5,7 +5,7 @@ from uuid import UUID
 from app.application.commands.groups.limits import MAX_GROUP_COMMAND_ATTEMPTS
 from app.application.commands.groups.send_message.command import SendGroupMessageCommand
 from app.application.commands.groups.send_message.result import SendGroupMessageResult
-from app.application.dto.messages import MessageDTO
+from app.application.dto.messages import message_snapshot
 from app.application.exceptions.groups import (
     ConcurrentModificationError,
     DialogNotFoundError,
@@ -15,7 +15,7 @@ from app.application.exceptions.groups import (
 )
 from app.application.ports.objects.attachments import AttachmentVerifierProtocol
 from app.application.ports.persistence.repositories.group_commands import (
-    GroupMessageRepositoryProtocol,
+    GroupSendRepositoryProtocol,
 )
 from app.domain.policies.message_posting import MessagePostingPolicy
 from app.domain.value_objects.client_message_id import ClientMessageId
@@ -27,7 +27,7 @@ from app.domain.value_objects.message_send_key import MessageSendKey
 class SendGroupMessageHandler:
     def __init__(
         self,
-        groups: GroupMessageRepositoryProtocol,
+        groups: GroupSendRepositoryProtocol,
         clock: Callable[[], datetime],
         ids: Callable[[], UUID],
         attachments: AttachmentVerifierProtocol,
@@ -66,17 +66,12 @@ class SendGroupMessageHandler:
             except GroupReadConflictError:
                 continue
             if existing is not None:
-                if (
-                    existing.dialog_id != command.dialog_id
-                    or existing.send_key != send_key
-                    or existing.content.attachments != content.attachments
-                    or (not existing.is_edited and existing.content != content)
-                ):
+                if not existing.matches_send(command.dialog_id, send_key, content):
                     raise MessageSendConflictError()
                 # Даже replay должен условно подтвердить текущие права.
                 if await self._groups.try_commit(snapshot, None, command_id=command_id):
                     return SendGroupMessageResult(
-                        message=MessageDTO.from_domain(existing),
+                        message=message_snapshot(existing),
                         group_version=snapshot.dialog.version,
                     )
                 continue
@@ -98,7 +93,7 @@ class SendGroupMessageHandler:
             )
             if await self._groups.try_commit(snapshot, message, command_id=command_id):
                 return SendGroupMessageResult(
-                    message=MessageDTO.from_domain(message),
+                    message=message_snapshot(message),
                     group_version=snapshot.dialog.version,
                 )
 
