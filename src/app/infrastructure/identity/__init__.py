@@ -1,1 +1,1 @@
-"""Identity service adapters."""
+"""Адаптеры для запросов к сервису Identity."""

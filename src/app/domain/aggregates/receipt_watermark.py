@@ -24,9 +24,7 @@ if TYPE_CHECKING:
 
 
 class ReceiptWatermark(VersionedMutableEntity):
-    """
-    Подтверждённая граница доставки и прочтения входящих сообщений участника в диалоге.
-    """
+    """Границы доставки и прочтения входящих сообщений участника диалога."""
 
     dialog_id: Annotated[
         UUID,
@@ -57,9 +55,7 @@ class ReceiptWatermark(VersionedMutableEntity):
 
     @model_validator(mode="after")
     def _validate_watermark_invariants(self) -> Self:
-        """
-        Гарантирует инвариант: прочтение не может опережать доставку (read <= delivered).
-        """
+        """Проверяет, что граница прочтения не опережает границу доставки."""
         for checkpoint in (self.delivered_through, self.read_through):
             if checkpoint is not None and checkpoint.dialog_id != self.dialog_id:
                 raise ReceiptDialogMismatchError()
@@ -78,9 +74,7 @@ class ReceiptWatermark(VersionedMutableEntity):
         watermark_id: UUID | None = None,
         now: datetime | None = None,
     ) -> Self:
-        """
-        Создаёт начальное пустое состояние ватермарки.
-        """
+        """Создаёт пустые границы доставки и прочтения."""
         instant = ensure_utc(now)
         return cls(
             id=watermark_id if watermark_id is not None else uuid7(),
@@ -94,9 +88,7 @@ class ReceiptWatermark(VersionedMutableEntity):
         )
 
     def is_delivered(self, target: MessagePosition | MessageCheckpoint) -> bool:
-        """
-        Проверяет, входит ли позиция сообщения или чекпоинт в подтверждённую границу доставки.
-        """
+        """Проверяет, охватывает ли граница доставки указанную позицию."""
         pos = self._position_in_dialog(target)
         if self.delivered_through is None:
             return False
@@ -109,9 +101,7 @@ class ReceiptWatermark(VersionedMutableEntity):
         return pos <= self.delivered_through.position
 
     def is_read(self, target: MessagePosition | MessageCheckpoint) -> bool:
-        """
-        Проверяет, входит ли позиция сообщения или чекпоинт в подтверждённую границу прочтения.
-        """
+        """Проверяет, охватывает ли граница прочтения указанную позицию."""
         pos = self._position_in_dialog(target)
         if self.read_through is None:
             return False
@@ -145,10 +135,10 @@ class ReceiptWatermark(VersionedMutableEntity):
         now: datetime,
     ) -> bool:
         """
-        Сдвигает границу ДОСТАВКИ входящих сообщений.
+        Продвигает границу доставки входящих сообщений.
 
-        Если чекпоинт уже доставлен — это запоздалый/повторный ACK,
-        метод возвращает False (no-op), версия и updated_at не меняются.
+        Для уже доставленного сообщения возвращает `False`, сохраняя версию и
+        `updated_at`.
         """
         checkpoint = self._checkpoint_for_ack(actor_id, dialog, through)
         if self.is_delivered(checkpoint):
@@ -168,11 +158,10 @@ class ReceiptWatermark(VersionedMutableEntity):
         now: datetime,
     ) -> bool:
         """
-        Сдвигает границу ПРОЧТЕНИЯ входящих сообщений.
-        Автоматически подтягивает границу доставки: delivered_through = max(delivered, read).
+        Продвигает границу прочтения, а при необходимости и границу доставки.
 
-        Если чекпоинт уже прочитан — это повторный ACK,
-        метод возвращает False (no-op), версия и updated_at не меняются.
+        Для уже прочитанного сообщения возвращает `False`, сохраняя версию и
+        `updated_at`.
         """
         checkpoint = self._checkpoint_for_ack(actor_id, dialog, through)
         if self.is_read(checkpoint):

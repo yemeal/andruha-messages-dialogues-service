@@ -7,10 +7,11 @@ from app.application.commands.groups.send_message.result import SendGroupMessage
 
 
 class SendGroupMessageCommand(BaseCommand[SendGroupMessageResult]):
-    """Новая отправка требует нового client ID; повтор сохраняет прежний ID.
+    """
+    Отправка в группу с постоянным `client_message_id` для повторов.
 
-    После реального редактирования текст повтора не определяет новое намерение:
-    возвращается актуальное сообщение без дубля или перезаписи текста.
+    Каждая новая отправка получает новый ID. После правки повтор с тем же ключом,
+    диалогом и вложениями возвращает текущую редакцию.
     """
 
     dialog_id: UUID

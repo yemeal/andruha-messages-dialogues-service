@@ -1,4 +1,4 @@
-"""Index pre-V005 gaps for the specified users without stopping their writers."""
+"""Индексирует пропуски в списках диалогов до V005 без остановки записи."""
 
 import argparse
 import asyncio

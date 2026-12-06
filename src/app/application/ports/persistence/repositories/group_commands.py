@@ -17,6 +17,7 @@ from app.application.ports.persistence.models import (
     GroupMutation,
     GroupOwnershipAcceptance,
     GroupOwnershipIntent,
+    GroupReceiptCommit,
     GroupSnapshot,
 )
 from app.domain.aggregates.group_dialog import GroupDialog
@@ -116,12 +117,16 @@ class GroupMembershipRepositoryProtocol(GroupRevisionRepositoryProtocol, Protoco
 class GroupReceiptRepositoryProtocol(GroupRevisionRepositoryProtocol, Protocol):
     async def try_commit(
         self,
-        expected: GroupSnapshot,
+        expected: GroupReceiptCommit,
         mutation: ReceiptWatermark | None,
         *,
         command_id: UUID,
     ) -> bool:
-        """Условно сохраняет подтверждение или сверяет ревизию без изменения границ."""
+        """Атомарно сохраняет ACK с планом доставки всем авторам из диапазона.
+
+        При повторе сверяет ревизию и завершает ожидающие эффекты короткого ACK.
+        Для длинного диапазона допустимо продолжить сохранённый план в фоне.
+        """
         ...
 
     async def get_message(

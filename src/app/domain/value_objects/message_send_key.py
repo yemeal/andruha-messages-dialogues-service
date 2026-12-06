@@ -8,7 +8,7 @@ from app.domain.value_objects.client_message_id import ClientMessageId
 
 
 class MessageSendKey(DomainModel):
-    """Идентичность одной логической отправки в пределах отправителя."""
+    """Ключ одной отправки в пределах отправителя."""
 
     sender_id: Annotated[
         UUID,

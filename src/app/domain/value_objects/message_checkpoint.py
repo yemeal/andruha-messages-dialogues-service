@@ -13,9 +13,7 @@ from app.domain.value_objects.message_position import MessagePosition
 
 @total_ordering
 class MessageCheckpoint(DomainModel):
-    """
-    Точка отсечки в истории диалога.
-    """
+    """Связывает позицию, ID и время создания сообщения в истории диалога."""
 
     position: Annotated[
         MessagePosition,
@@ -43,9 +41,7 @@ class MessageCheckpoint(DomainModel):
         message_id: UUID,
         timestamp: datetime | None = None,
     ) -> Self:
-        """
-        Фабричный метод создания чекпоинта.
-        """
+        """Создаёт контрольную точку по позиции, ID и времени сообщения."""
         return cls(
             position=position,
             message_id=message_id,

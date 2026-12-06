@@ -11,7 +11,7 @@ from app.domain.value_objects.message_position import MessagePosition
 
 
 class MessagePostingPolicy:
-    """Проверяет правила загруженного диалога; сохранение выполняет application."""
+    """Проверяет правила отправки в загруженном диалоге."""
 
     @staticmethod
     def create_message(

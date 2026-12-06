@@ -18,7 +18,7 @@ class CheckpointMessageMismatchError(DomainError):
 
 
 class ReceiptActorMismatchError(DomainError):
-    """Подтверждение может выполнить только владелец watermark."""
+    """Подтверждение доступно только участнику, которому принадлежит граница."""
 
     default_message: ClassVar[str] = "Receipt actor does not own this watermark"
 

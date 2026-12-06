@@ -32,7 +32,7 @@ class GroupMemberAlreadyExistsError(DomainError):
 
 
 class CannotRemoveOwnerError(DomainError):
-    """Владелец группы не может быть удален из участников."""
+    """Нельзя исключить владельца из состава группы."""
 
     default_message: ClassVar[str] = "Group owner cannot be removed from members"
 

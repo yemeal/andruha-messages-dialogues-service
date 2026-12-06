@@ -9,7 +9,7 @@ from app.application.commands.dialogues.send_saved_message.result import (
 
 
 class SendSavedMessageCommand(BaseCommand[SendSavedMessageResult]):
-    """Команда отправки сообщения в личное пространство «Избранное» (SavedDialog)."""
+    """Отправка сообщения в «Избранное»."""
 
     dialog_id: UUID
     actor_id: UUID

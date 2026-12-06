@@ -43,6 +43,9 @@ from app.infrastructure.persistence.cassandra.limits import (
     GROUP_READ_CONCURRENCY,
     MAX_ATTEMPTS,
 )
+from app.infrastructure.persistence.cassandra.projections.history_authors import (
+    CassandraHistoryAuthors,
+)
 from app.infrastructure.persistence.cassandra.projections.journal import (
     Dialog,
     DialogChange,
@@ -52,20 +55,27 @@ from app.infrastructure.persistence.cassandra.projections.journal import (
 from app.infrastructure.persistence.cassandra.recovery.groups import (
     RecoverableGroupCommands,
 )
+from app.infrastructure.persistence.cassandra.recovery.outbox import CassandraOutbox
 from app.infrastructure.persistence.cassandra.repositories.message_acceptance import (
     pending_messages,
 )
 
 
 class CassandraMessageViews:
-    def __init__(self, session: Session | AsyncCassandraSession) -> None:
+    def __init__(
+        self,
+        session: Session | AsyncCassandraSession,
+        *,
+        group_outbox: CassandraOutbox | None = None,
+    ) -> None:
         self.session = (
             session
             if isinstance(session, AsyncCassandraSession)
             else AsyncCassandraSession(session)
         )
         self.journal = UserProjectionJournal(self.session)
-        self.groups = RecoverableGroupCommands(self)
+        self.groups = RecoverableGroupCommands(self, outbox=group_outbox)
+        self.authors = CassandraHistoryAuthors(self.session)
 
     @storage_boundary
     async def ensure_removal_notice(
@@ -148,16 +158,24 @@ class CassandraMessageViews:
     @storage_boundary
     async def store_message(self, message: Message) -> None:
         payload = message.model_dump_json()
+        columns = "dialog_id, bucket, position, payload"
+        values = (
+            message.dialog_id,
+            (message.position.value - 1) // BUCKET_SIZE,
+            message.position.value,
+            payload,
+        )
+        placeholders = "%s, %s, %s, %s"
+        if await self.authors.has_index():
+            columns += ", sender_id"
+            placeholders += ", %s"
+            values = (*values, message.sender_id)
         await self.session.execute(
             conditional_write(
-                "INSERT INTO message_history (dialog_id, bucket, position, payload) VALUES (%s, %s, %s, %s) IF NOT EXISTS"
+                f"INSERT INTO message_history ({columns}) "
+                f"VALUES ({placeholders}) IF NOT EXISTS"
             ),
-            (
-                message.dialog_id,
-                (message.position.value - 1) // BUCKET_SIZE,
-                message.position.value,
-                payload,
-            ),
+            values,
         )
         await self.session.execute(
             conditional_write(

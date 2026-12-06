@@ -13,8 +13,10 @@ class SavedDialogRepositoryProtocol(Protocol):
     async def create_or_get(
         self, candidate: SavedDialog
     ) -> CanonicalDialog[SavedDialog]:
-        """Атомарно возвращает единственный SavedDialog для владельца.
+        """
+        Атомарно создаёт или возвращает единственный сохранённый диалог владельца.
 
-        При конкуренции и неизвестном исходе действуют гарантии DirectDialog.
+        При конкуренции возвращает сохранённую запись. Неизвестный исход проверяет по
+        ней или сообщает `StorageUnavailableError`.
         """
         ...

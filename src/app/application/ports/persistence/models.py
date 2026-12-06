@@ -21,7 +21,7 @@ class CanonicalDialog[T: DirectDialog | SavedDialog]:
 
 @dataclass(frozen=True)
 class DialogSnapshot[DialogT: DirectDialog | SavedDialog | GroupDialog]:
-    """Изолированный снимок агрегата и ревизии атомарного принятия команд."""
+    """Изолированный снимок диалога с ревизией, по которой принимают команды."""
 
     dialog: DialogT
     revision: int
@@ -29,7 +29,25 @@ class DialogSnapshot[DialogT: DirectDialog | SavedDialog | GroupDialog]:
 
 
 class GroupSnapshot(DialogSnapshot[GroupDialog]):
-    """Снимок группового диалога."""
+    """Снимок группы с ревизией и последней позицией сообщения."""
+
+
+@dataclass(frozen=True)
+class GroupReceiptFanout:
+    """Диапазон новых границ и допустимые авторы на ревизии принятия."""
+
+    after: int
+    through: int
+    eligible_authors: frozenset[UUID]
+
+
+@dataclass(frozen=True)
+class GroupReceiptCommit(GroupSnapshot):
+    """Условия записи ACK и план эффектов для изменившейся границы."""
+
+    reader_id: UUID
+    previous_version: int
+    fanout: GroupReceiptFanout | None
 
 
 @dataclass(frozen=True)

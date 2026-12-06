@@ -17,7 +17,6 @@ concurrency:
 
 env:
   IMAGE_NAME: local/${{ github.event.repository.name }}:ci
-  DOCKER_BUILD_TARGET: runtime
   PYTHON_VERSION: "3.14"
   UV_VERSION: latest
   COVERAGE_MIN: "80"
@@ -105,6 +104,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
+      MESSAGES_TEST_CASSANDRA_HOST: 127.0.0.1
+      MESSAGES_TEST_CASSANDRA_PORT: 9042
       COVERAGE_FILE: .coverage.unit
     steps:
       - name: Checkout repository
@@ -134,6 +135,11 @@ jobs:
     name: Integration tests
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      MESSAGES_TEST_CASSANDRA_HOST: 127.0.0.1
+      MESSAGES_TEST_CASSANDRA_PORT: 9042
+      MESSAGES_TEST_KAFKA_BOOTSTRAP: 127.0.0.1:29092
+      COVERAGE_FILE: .coverage.integration
     services:
       cassandra:
         image: cassandra:5.0.8-bookworm
@@ -142,15 +148,26 @@ jobs:
           HEAP_NEWSIZE: 128M
         ports:
           - 9042:9042
+        options: --health-cmd "cqlsh -e 'SELECT release_version FROM system.local'" --health-interval 10s --health-timeout
+          10s --health-start-period 40s --health-retries 15
+      kafka:
+        image: apache/kafka:3.9.2
+        env:
+          KAFKA_NODE_ID: 1
+          KAFKA_PROCESS_ROLES: broker,controller
+          KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:29093
+          KAFKA_LISTENERS: PLAINTEXT://:29092,CONTROLLER://:29093
+          KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://127.0.0.1:29092
+          KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+          KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+          KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+          KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+          KAFKA_HEAP_OPTS: -Xms256m -Xmx512m
+        ports:
+          - 127.0.0.1:29092:29092
         options: >-
-          --health-cmd "cqlsh -e 'SELECT release_version FROM system.local'"
-          --health-interval 10s --health-timeout 10s
-          --health-start-period 40s --health-retries 15
-
-    env:
-      COVERAGE_FILE: .coverage.integration
-      MESSAGES_TEST_CASSANDRA_HOST: 127.0.0.1
-      MESSAGES_TEST_CASSANDRA_PORT: 9042
+          --health-cmd "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:29092 --list"
+          --health-interval 5s --health-timeout 10s --health-start-period 15s --health-retries 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -163,8 +180,42 @@ jobs:
           uv-version: ${{ env.UV_VERSION }}
       - name: Reset coverage data
         run: uv run coverage erase
+      - name: Create Kafka test topics
+        env:
+          KAFKA_CONTAINER_ID: ${{ job.services.kafka.id }}
+        run: |
+          for topic in messaging.commands.v1 messaging.events.v1 messaging.commands.v1.dlq; do
+            docker exec "$KAFKA_CONTAINER_ID" /opt/kafka/bin/kafka-topics.sh \
+              --bootstrap-server localhost:29092 --create --if-not-exists \
+              --topic "$topic" --partitions 3 --replication-factor 1
+          done
       - name: Integration tests
-        run: uv run pytest tests/integration --cov=app --cov-branch --cov-append --cov-report= --cov-fail-under=0
+        run: >-
+          uv run pytest tests/integration --cov=app --cov-branch --cov-append
+          --cov-report= --cov-fail-under=0 --junitxml=integration-results.xml
+      - name: Require Kafka acceptance cases
+        run: |
+          uv run python - <<'PY'
+          from xml.etree.ElementTree import parse
+
+          required = {
+              "test_command_offset_waits_for_outbox_broker_ack",
+              "test_invalid_kafka_command_reaches_dlq_and_next_command_completes",
+              "test_kafka_worker_probe_requires_running_role_and_schema[consumer]",
+              "test_kafka_worker_probe_requires_running_role_and_schema[publisher]",
+              "test_legacy_attachment_send_keeps_the_partition_moving",
+              "test_rebalance_recovers_durable_send_before_offset_commit",
+              "test_lost_publish_ack_retries_the_same_outbox_envelope",
+          }
+          report = parse("integration-results.xml")
+          executed = {
+              case.get("name") for case in report.iter("testcase")
+              if case.find("skipped") is None
+          }
+          missing = required - executed
+          if missing:
+              raise SystemExit("Required Kafka tests did not run: " + ", ".join(sorted(missing)))
+          PY
       - name: Upload coverage data
         uses: actions/upload-artifact@v7
         with:
@@ -255,21 +306,6 @@ jobs:
           GITLEAKS_ENABLE_COMMENTS: 'false'
           GITLEAKS_ENABLE_UPLOAD_ARTIFACT: 'false'
 
-  # Required by the main branch ruleset.
-  quality-summary:
-    name: Quality and tests
-    needs: [ruff-check, ruff-format, type-check, repository-checks, quality-and-tests, dependency-audit]
-    if: ${{ always() }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions: {}
-    steps:
-      - name: Require all prerequisite jobs to pass
-        shell: bash
-        env:
-          CI_RESULTS: ${{ toJSON(needs) }}
-        run: jq --exit-status 'length > 0 and all(.[]; .result == "success")' <<< "${CI_RESULTS}"
-
   build:
     name: Docker Build
     runs-on: ubuntu-latest
@@ -290,15 +326,16 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
       - name: Build runtime image
-        uses: docker/build-push-action@v7
+        uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
         with:
-          context: .
-          target: ${{ env.DOCKER_BUILD_TARGET }}
-          push: false
+          source: .
+          files: compose.build.yml
+          targets: messages-dialogues-service
           load: true
-          tags: ${{ env.IMAGE_NAME }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          set: |
+            messages-dialogues-service.tags=${{ env.IMAGE_NAME }}
+            messages-dialogues-service.cache-from=type=gha
+            messages-dialogues-service.cache-to=type=gha,mode=max
       - name: Export built image
         run: docker image save --output "${RUNNER_TEMP}/runtime-image.tar" "${IMAGE_NAME}"
       - name: Upload built image
@@ -465,7 +502,8 @@ jobs:
         run: |
           set -Eeuo pipefail
 
-          service_port="$(awk '/^EXPOSE / { print $2; exit }' Dockerfile)"
+          service_port="$(docker run --rm "${IMAGE_NAME}" python -c \
+            'from app.core.settings import get_settings; print(get_settings().PORT)')"
           test -n "${service_port}"
 
           container_name="${GITHUB_REPOSITORY##*/}-smoke-${GITHUB_RUN_ID}"
@@ -507,9 +545,40 @@ jobs:
             --output "${ready_body}" \
             http://127.0.0.1:18080/health/ready
           grep --quiet '"status":"ready"' "${ready_body}"
+      - name: Smoke-test configured HTTP port
+        shell: bash
+        run: |
+          set -Eeuo pipefail
 
+          container_name="${GITHUB_REPOSITORY##*/}-port-${GITHUB_RUN_ID}"
+          container_port=18081
+          trap 'docker stop "${container_name}" >/dev/null 2>&1 || true' EXIT
+          docker run --detach --rm \
+            --name "${container_name}" \
+            --env "PORT=${container_port}" \
+            --publish "127.0.0.1::${container_port}" \
+            "${IMAGE_NAME}"
+          binding="$(docker port "${container_name}" "${container_port}/tcp")"
+          curl --retry 20 --retry-delay 1 --retry-all-errors --max-time 3 \
+            --fail --silent --show-error "http://${binding}/health/ready" \
+            | grep --quiet '"status":"ready"'
       - name: Smoke-test async Cassandra migrations in the runtime image
-        run: python scripts/smoke_cassandra.py --image "${IMAGE_NAME}"
+        run: python scripts/smoke_cassandra.py --image "${IMAGE_NAME}" --result-file "${RUNNER_TEMP}/cassandra-smoke.json"
+
+  # Required by the main branch ruleset.
+  quality-summary:
+    name: Quality and tests
+    needs: [ruff-check, ruff-format, type-check, repository-checks, quality-and-tests, dependency-audit]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require all prerequisite jobs to pass
+        shell: bash
+        env:
+          CI_RESULTS: ${{ toJSON(needs) }}
+        run: jq --exit-status 'length > 0 and all(.[]; .result == "success")' <<< "${CI_RESULTS}"
 
   # Required by the main branch ruleset.
   docker-summary:

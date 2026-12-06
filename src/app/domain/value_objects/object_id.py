@@ -7,7 +7,7 @@ from app.domain.base import DomainModel
 
 
 class ObjectId(DomainModel):
-    """Непрозрачная стабильная идентичность объекта внешнего хранилища."""
+    """Стабильный непрозрачный ID объекта во внешнем хранилище."""
 
     value: Annotated[UUID, Field(description="ID объекта, выданный Object Storage.")]
 

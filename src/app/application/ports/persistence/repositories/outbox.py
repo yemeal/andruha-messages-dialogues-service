@@ -6,14 +6,10 @@ from app.application.ports.dto.outbox import OutboxMessage
 
 
 class OutboxRepositoryProtocol(Protocol):
-    """
-    Durable lifecycle outbox-таблицы интеграционных событий Messages and Dialogues Service.
-    """
+    """Хранилище исходящей очереди интеграционных событий сервиса."""
 
     async def save_messages(self, messages: tuple[OutboxMessage, ...]) -> None:
-        """
-        Сохраняет пачку outbox-сообщений.
-        """
+        """Сохраняет пакет записей исходящей очереди."""
         ...
 
     async def claim_batch(
@@ -25,8 +21,19 @@ class OutboxRepositoryProtocol(Protocol):
         limit: int,
     ) -> list[OutboxMessage]:
         """
-        Берёт пачку сообщений в обработку воркером (переводит в CLAIMED).
+        Выдаёт обработчику пакет записей, переводя их в `CLAIMED` на заданный срок.
         """
+        ...
+
+    async def claim_message(
+        self,
+        message_id: UUID,
+        *,
+        owner_token: UUID,
+        claimed_at: datetime,
+        claim_expires_at: datetime,
+    ) -> OutboxMessage | None:
+        """Арендует сохранённую запись по ID, если она готова к публикации."""
         ...
 
     async def finalize_published(
@@ -36,9 +43,7 @@ class OutboxRepositoryProtocol(Protocol):
         owner_token: UUID,
         published_at: datetime,
     ) -> bool:
-        """
-        Помечает сообщение успешно опубликованным (SUCCESS, terminal_at=published_at).
-        """
+        """Отмечает успешную публикацию (`SUCCESS`) и сохраняет её время."""
         ...
 
     async def schedule_retry(
@@ -50,7 +55,7 @@ class OutboxRepositoryProtocol(Protocol):
         error_class: str = "TransientPublishError",
     ) -> bool:
         """
-        Планирует повторную попытку публикации (PENDING, available_at=available_at).
+        Возвращает запись в очередь (`PENDING`) с заданным временем следующей попытки.
         """
         ...
 
@@ -62,7 +67,5 @@ class OutboxRepositoryProtocol(Protocol):
         quarantined_at: datetime,
         error_class: str = "PermanentOutboxPublishError",
     ) -> bool:
-        """
-        Отправляет сообщение в карантин (QUARANTINED, terminal_at=quarantined_at).
-        """
+        """Отправляет запись в карантин (`QUARANTINED`) и сохраняет время операции."""
         ...

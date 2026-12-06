@@ -4,16 +4,15 @@ from app.domain.exceptions.base import InvalidDomainTimestampError
 
 
 def utc_now() -> datetime:
-    """
-    Возвращает текущее время в таймзоне UTC.
-    """
+    """Возвращает текущее время в UTC."""
     return datetime.now(UTC)
 
 
 def ensure_utc(dt: datetime | None = None) -> datetime:
     """
-    Приводит переданное время к UTC либо возвращает текущее время (utc_now).
-    Если передан naive datetime (без таймзоны), поднимает InvalidDomainTimestampError.
+    Приводит время к UTC или берёт текущее при `None`.
+
+    Время без часового пояса вызывает `InvalidDomainTimestampError`.
     """
     if dt is None:
         return utc_now()

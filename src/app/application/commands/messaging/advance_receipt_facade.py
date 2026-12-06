@@ -16,6 +16,7 @@ from app.application.commands.groups.advance_receipt.handler import (
 )
 from app.application.dto.base import BaseDTO
 from app.application.dto.receipts import ReceiptWatermarkDTO
+from app.application.exceptions.dependencies import StorageUnavailableError
 from app.application.exceptions.dialogues import (
     ReceiptsNotSupportedError,
     UnsupportedDialogKindError,
@@ -54,15 +55,19 @@ class AdvanceReceiptFacadeHandler:
         advance_group: AdvanceGroupReceiptHandler,
         *,
         dialog_access: GetDialogKindHandler | None = None,
+        enabled: bool = True,
     ) -> None:
         self._dialog_lookup = dialog_lookup
         self._advance_direct = advance_direct
         self._advance_group = advance_group
         self._dialog_access = dialog_access
+        self._enabled = enabled
 
     async def __call__(
         self, command: AdvanceReceiptFacadeCommand
     ) -> AdvanceReceiptFacadeResult:
+        if not self._enabled:
+            raise StorageUnavailableError("Receipt writes are disabled")
         kind = await self._dialog_lookup.get_dialog_kind(command.dialog_id)
         if kind is None:
             raise DialogNotFoundError(command.dialog_id)

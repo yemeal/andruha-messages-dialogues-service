@@ -1,4 +1,4 @@
-"""Verify Identity access tokens with a preloaded immutable RSA public-key ring."""
+"""Проверяет токены доступа Identity по заранее загруженным открытым ключам RSA."""
 
 from types import MappingProxyType
 from typing import Annotated, Literal, Self
@@ -16,7 +16,7 @@ NumericDate = Annotated[float, Field(strict=True, allow_inf_nan=False)]
 
 
 class InvalidAccessTokenError(Exception):
-    """The token does not establish a trusted Identity principal."""
+    """Токен доступа не подтверждает личность пользователя."""
 
 
 class AccessTokenClaims(BaseModel):

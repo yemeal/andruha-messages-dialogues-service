@@ -1,4 +1,4 @@
-"""Typed CQL rows and JSON restoration shared by the storage adapters."""
+"""Типизированные строки CQL и чтение записей JSON для адаптеров хранилища."""
 
 from collections.abc import Awaitable, Callable
 from functools import wraps

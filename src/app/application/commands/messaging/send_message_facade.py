@@ -37,7 +37,7 @@ class SendMessageFacadeResult(BaseDTO):
 
 
 class SendMessageFacadeCommand(BaseCommand[SendMessageFacadeResult]):
-    """Единая команда отправки сообщения с маршрутизацией по dialog_id."""
+    """Отправка сообщения с маршрутизацией по ID диалога."""
 
     dialog_id: UUID
     actor_id: UUID

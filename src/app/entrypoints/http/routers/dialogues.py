@@ -14,7 +14,7 @@ from fastapi import (
     Request,
     Response,
 )
-from pydantic import UUID7, BaseModel, ConfigDict, Field
+from pydantic import UUID7, AfterValidator, BaseModel, ConfigDict, Field
 from pydantic.alias_generators import to_camel
 
 from app.application.commands.dialogues.create_direct.command import (
@@ -54,6 +54,7 @@ from app.application.dto.messages import (
     MessageTombstoneDTO,
 )
 from app.application.dto.receipts import ReceiptCheckpointDTO, ReceiptWatermarkDTO
+from app.application.dto.sync import SyncEntry
 from app.application.exceptions.dependencies import StorageUnavailableError
 from app.application.queries.dialogues.get_dialog_by_id.query import GetDialogByIdQuery
 from app.application.queries.dialogues.get_dialog_list.query import GetDialogListQuery
@@ -75,6 +76,7 @@ from app.domain.limits import (
     MAX_MESSAGE_TEXT_LENGTH,
 )
 from app.domain.policies.message_delivery import MessageDeliveryStatus
+from app.domain.value_objects.message_text import normalize_message_text
 from app.infrastructure.bootstrap.messaging import MessagingRuntime
 from app.infrastructure.security.access_tokens import InvalidAccessTokenError
 
@@ -134,13 +136,28 @@ class GroupResponse(HTTPModel):
         )
 
 
+def check_normalized_text_length(text: str) -> str:
+    if len(normalize_message_text(text)) > MAX_MESSAGE_TEXT_LENGTH:
+        raise ValueError(
+            f"Normalized text exceeds {MAX_MESSAGE_TEXT_LENGTH} characters"
+        )
+    return text
+
+
+MessageTextInput = Annotated[
+    str,
+    AfterValidator(check_normalized_text_length),
+    Field(description=f"До {MAX_MESSAGE_TEXT_LENGTH} символов после нормализации."),
+]
+
+
 class SendTextRequest(HTTPModel):
     client_message_id: UUID
-    text: str = Field(min_length=1, max_length=MAX_MESSAGE_TEXT_LENGTH)
+    text: MessageTextInput = Field(min_length=1)
 
 
 class EditTextRequest(HTTPModel):
-    text: str | None = Field(max_length=MAX_MESSAGE_TEXT_LENGTH)
+    text: MessageTextInput | None
 
 
 class AdvanceReceiptRequest(HTTPModel):
@@ -322,6 +339,29 @@ class DialogsResponse(HTTPModel):
     next_cursor: str | None
 
 
+class SendRejectionResponse(HTTPModel):
+    client_message_id: UUID
+    code: str
+
+
+class SendConfirmationResponse(HTTPModel):
+    client_message_id: UUID
+
+
+def deleted_send_confirmation(
+    item: SyncEntry, actor: UUID
+) -> SendConfirmationResponse | None:
+    message = item.message
+    if item.type != "message.persisted.v1" or not isinstance(
+        message, MessageTombstoneDTO
+    ):
+        return None
+    author_snapshot = message.legacy_message
+    if author_snapshot is None or author_snapshot.sender_id != actor:
+        return None
+    return SendConfirmationResponse(client_message_id=author_snapshot.client_message_id)
+
+
 class SyncResponseEntry(HTTPModel):
     sequence: int
     event_id: UUID
@@ -329,6 +369,12 @@ class SyncResponseEntry(HTTPModel):
     dialog_id: UUID
     message: MessageSnapshotResponse | None
     receipt: ReceiptWatermarkResponse | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    send_rejection: SendRejectionResponse | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    send_confirmation: SendConfirmationResponse | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
 
@@ -369,6 +415,7 @@ Limit = Annotated[int, Query(ge=1, le=MAX_PAGE_SIZE)]
 Cursor = Annotated[str | None, Query(max_length=2048)]
 View = Literal["v1", "groups-v1"]
 ReceiptView = Annotated[Literal["watermarks-v1"] | None, Query(alias="receiptView")]
+SendView = Annotated[Literal["confirmations-v1"] | None, Query(alias="sendView")]
 
 
 @router.post("/groups", response_model=GroupResponse)
@@ -536,6 +583,7 @@ async def sync(
     view: View = "v1",
     message_view: MessageView = "v1",
     receipt_view: ReceiptView = None,
+    send_view: SendView = None,
 ) -> SyncResponse:
     response.headers["Cache-Control"] = "no-store"
     scope = "sync:sequence:asc" if view == "v1" else "sync:sequence:asc:groups-v1"
@@ -566,6 +614,15 @@ async def sync(
                 else None,
                 receipt=ReceiptWatermarkResponse.from_dto(item.receipt)
                 if item.receipt is not None
+                else None,
+                send_rejection=SendRejectionResponse(
+                    client_message_id=item.send_rejection.client_message_id,
+                    code=item.send_rejection.code,
+                )
+                if item.send_rejection is not None
+                else None,
+                send_confirmation=deleted_send_confirmation(item, actor)
+                if send_view is not None and message_view == "tombstones-v1"
                 else None,
             )
             for item in batch.items

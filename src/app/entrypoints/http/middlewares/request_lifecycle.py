@@ -1,4 +1,4 @@
-"""Observability adapters for a request-scoped ASGI lifecycle."""
+"""Контекст и журналирование этапов обработки запроса ASGI."""
 
 from collections.abc import Generator
 from contextlib import AbstractContextManager, contextmanager
@@ -11,7 +11,7 @@ from structlog.contextvars import bound_contextvars, clear_contextvars
 
 class RequestContext(Protocol):
     def bind(self, request_id: str) -> AbstractContextManager[None]:
-        """Bind a request ID for one ASGI invocation."""
+        """Привязывает ID к контексту одного запроса ASGI."""
         ...
 
 

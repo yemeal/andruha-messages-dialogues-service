@@ -1,2 +1,2 @@
 class ApplicationError(Exception):
-    """Ожидаемый отказ application-сценария."""
+    """Ожидаемый отказ прикладного сценария."""

@@ -6,7 +6,10 @@ from pydantic import BaseModel
 from app.application.exceptions.dependencies import StorageUnavailableError
 from app.infrastructure.persistence.cassandra.driver.statements import conditional_write
 from app.infrastructure.persistence.cassandra.limits import MAX_ATTEMPTS
-from app.infrastructure.persistence.cassandra.recovery.work import CassandraWork
+from app.infrastructure.persistence.cassandra.recovery.work import (
+    CassandraWork,
+    WorkItem,
+)
 from app.infrastructure.persistence.cassandra.repositories.group_commands import (
     CassandraGroupCommands,
 )
@@ -20,6 +23,48 @@ class CommandWork(BaseModel):
     @property
     def key(self) -> str:
         return f"{self.dialog_id}:{self.command_id}@{self.revision}"
+
+
+async def repair_commands(
+    work: CassandraWork,
+    limit: int,
+    finish: Callable[[CommandWork], Awaitable[bool | None]],
+) -> int:
+    """Восстанавливает команды одной очереди по сохранённым идентификаторам."""
+
+    async def process(item: WorkItem) -> None:
+        await finish(CommandWork.model_validate_json(item.payload))
+
+    return await work.repair(limit, process)
+
+
+async def recover_projected_result(
+    journal: CassandraGroupCommands,
+    dialog_id: UUID,
+    command_id: UUID,
+    matches: Callable[[str, str, str], bool],
+    finish: Callable[[CommandWork], Awaitable[bool | None]],
+) -> str | None:
+    """Завершает незаконченные проекции и возвращает исходный архивный результат."""
+    working = await journal.working_command(dialog_id, command_id)
+    if working is not None:
+        if not matches(working.command_kind, working.intent, working.result):
+            return None
+        await finish(
+            CommandWork(
+                dialog_id=dialog_id,
+                command_id=command_id,
+                revision=working.revision - 1,
+            )
+        )
+    archived = await journal.archived_command(dialog_id, command_id)
+    if archived is None:
+        if working is not None:
+            raise StorageUnavailableError("Command effects are pending")
+        return None
+    if matches(archived.command_kind, archived.intent, archived.result):
+        return archived.result
+    return None
 
 
 async def complete_command_projection(

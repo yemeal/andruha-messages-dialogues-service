@@ -4,14 +4,17 @@ from uuid import UUID
 
 class RegisteredUsersProtocol(Protocol):
     async def require_registered_many(self, user_ids: tuple[UUID, ...]) -> None:
-        """Confirm a bounded set through batched Identity requests."""
+        """
+        Проверяет завершённую регистрацию пользователей в Identity пакетами
+        ограниченного размера.
+        """
         ...
 
     async def require_registered(self, user_id: UUID) -> None:
-        """Подтверждает завершённую регистрацию через контракт Identity.
+        """
+        Проверяет завершённую регистрацию пользователя в Identity.
 
-        UserNotRegisteredError означает подтверждённый отрицательный ответ;
-        IdentityUnavailableError означает отсутствие достоверного ответа.
-        Наличие Profile и незавершённая регистрация не являются подтверждением.
+        Подтверждённый отказ даёт `UserNotRegisteredError`. Если Identity не дал
+        достоверного ответа, возникает `IdentityUnavailableError`.
         """
         ...

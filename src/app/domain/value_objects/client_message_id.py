@@ -9,8 +9,9 @@ from app.domain.exceptions.messages import InvalidClientMessageIdVersionError
 
 class ClientMessageId(DomainModel):
     """
-    Клиентский токен идемпотентности отправки сообщения (строго UUIDv7).
-    Новая логическая отправка обязана получить новый ID; retry сохраняет прежний.
+    Клиентский UUIDv7 для идемпотентности отправки.
+
+    У новой отправки новый ID, у повтора прежний.
     """
 
     value: Annotated[
@@ -29,23 +30,17 @@ class ClientMessageId(DomainModel):
 
     @classmethod
     def generate(cls) -> Self:
-        """
-        Генерирует новый клиентский идентификатор версии 7.
-        """
+        """Генерирует новый UUIDv7 для отправки."""
         return cls(value=uuid7())
 
     @classmethod
     def from_uuid(cls, value: UUID) -> Self:
-        """
-        Создаёт объект-значение из существующего UUID.
-        """
+        """Проверяет UUID и создаёт идентификатор отправки."""
         return cls(value=value)
 
     @classmethod
     def from_str(cls, value: str) -> Self:
-        """
-        Парсит строковое представление UUID.
-        """
+        """Создаёт проверенный идентификатор отправки из строки UUID."""
         return cls(value=UUID(value))
 
     def __str__(self) -> str:

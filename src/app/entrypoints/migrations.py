@@ -1,4 +1,4 @@
-"""Versioned Cassandra migrations; every CQL operation uses the async adapter."""
+"""Управляет версиями схемы Cassandra через асинхронный CQL."""
 
 import argparse
 import asyncio

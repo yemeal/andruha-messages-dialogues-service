@@ -1,16 +1,23 @@
-"""Bounded, durable work discovery. Idempotent repair does not require a lease."""
+"""
+Ограниченная очередь восстановления. Идемпотентные задачи можно повторять без аренды.
+"""
 
 import hashlib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import suppress
 
+import structlog
 from pydantic import BaseModel
 
 from app.application.exceptions.dependencies import StorageUnavailableError
+from app.application.exceptions.groups import GroupReadConflictError
 from app.infrastructure.persistence.cassandra.driver.async_session import (
     AsyncCassandraSession,
 )
-from app.infrastructure.persistence.cassandra.driver.records import PayloadRow
+from app.infrastructure.persistence.cassandra.driver.records import (
+    PayloadRow,
+    storage_boundary,
+)
 from app.infrastructure.persistence.cassandra.driver.statements import (
     DRIVER_ERRORS,
     conditional_write,
@@ -21,6 +28,8 @@ from app.infrastructure.persistence.cassandra.limits import (
     WORK_CAPACITY,
     WORK_SHARDS,
 )
+
+logger = structlog.get_logger(__name__)
 
 
 class WorkItem(BaseModel):
@@ -42,6 +51,7 @@ class CassandraWork:
         self.session = session
         self.kind = kind
         self._next_shard = 0
+        self._repair_after: dict[int, str] = {}
 
     def shard(self, key: str) -> int:
         return int.from_bytes(hashlib.sha256(key.encode()).digest()[:4]) % WORK_SHARDS
@@ -131,12 +141,46 @@ class CassandraWork:
         raise StorageUnavailableError("Recovery completion is busy")
 
     async def pending(self, *, limit: int) -> tuple[WorkItem, ...]:
+        """Возвращает ограниченную выборку задач для проверки очереди."""
         return tuple(
             [item async for item in self.iter_pending(limit=limit, page_size=limit)]
         )
 
+    @storage_boundary
+    async def repair(
+        self,
+        limit: int,
+        process: Callable[[WorkItem], Awaitable[None]],
+        *,
+        raise_if_unavailable: bool = False,
+    ) -> int:
+        """Пробует ограниченное число задач, оставляя отложенные для следующего обхода."""
+        attempt = storage_boundary(process)
+        processed = deferred = 0
+        first_failure: StorageUnavailableError | None = None
+        async for item in self.iter_pending(limit=limit, page_size=limit, resume=True):
+            try:
+                await attempt(item)
+            except (StorageUnavailableError, GroupReadConflictError) as error:
+                deferred += 1
+                if (
+                    raise_if_unavailable
+                    and first_failure is None
+                    and isinstance(error, StorageUnavailableError)
+                ):
+                    first_failure = error
+            else:
+                processed += 1
+        if deferred:
+            logger.warning(
+                "message_repair_tasks_deferred", queue=self.kind, count=deferred
+            )
+        if first_failure is not None:
+            raise first_failure
+        return processed
+
     async def iter_pending(
-        self, *, limit: int, page_size: int
+        self, *, limit: int, page_size: int, resume: bool = False
     ) -> AsyncIterator[WorkItem]:
         if not 1 <= page_size <= limit <= WORK_CAPACITY:
             raise ValueError("Invalid recovery scan bounds")
@@ -145,7 +189,7 @@ class CassandraWork:
         remaining = limit
         for step in range(WORK_SHARDS):
             shard = (start + step) % WORK_SHARDS
-            after = "task"
+            after = self._repair_after.get(shard, "task") if resume else "task"
             while remaining:
                 size = min(remaining, page_size)
                 page = await self.session.execute(
@@ -158,9 +202,13 @@ class CassandraWork:
                 for row in page.current_rows:
                     item = WorkItem.model_validate(row, from_attributes=True)
                     after = item.row_key
+                    if resume:
+                        self._repair_after[shard] = after
                     remaining -= 1
                     yield item
                 if remaining == 0:
                     return
                 if len(page.current_rows) < size:
+                    if resume:
+                        self._repair_after.pop(shard, None)
                     break

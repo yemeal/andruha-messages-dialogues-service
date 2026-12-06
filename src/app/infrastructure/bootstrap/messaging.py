@@ -1,4 +1,4 @@
-"""Собирает прикладные сценарии для HTTP и подключает адаптеры Cassandra."""
+"""Собирает прикладные сценарии Messages с адаптерами Cassandra."""
 
 import asyncio
 import random
@@ -53,6 +53,7 @@ from app.application.commands.messaging.delete_message.handler import (
 from app.application.commands.messaging.send_message_facade import (
     SendMessageFacadeHandler,
 )
+from app.application.events.origin import CommandOrigin
 from app.application.exceptions.dependencies import StorageUnavailableError
 from app.application.ports.identity.member_profiles import MemberProfilesProtocol
 from app.application.ports.identity.registered_users import RegisteredUsersProtocol
@@ -129,18 +130,98 @@ class AttachmentsUnavailableError(Exception):
     pass
 
 
+class AttachmentsDisabledError(AttachmentsUnavailableError):
+    """В текущем режиме Messages принимает только текст."""
+
+
 class TextOnlyAttachments:
     async def require_ready(
         self, sender_id: UUID, attachments: tuple[ObjectId, ...]
     ) -> None:
-        raise AttachmentsUnavailableError()
+        raise AttachmentsDisabledError()
 
 
 class _Table(BaseModel):
     table_name: str
 
 
-class MessagingRuntime:
+class MessageWrites:
+    """Подключает одни сценарии отправки и подтверждений к HTTP и Kafka."""
+
+    def __init__(
+        self,
+        session: Session | AsyncCassandraSession,
+        *,
+        origin: CommandOrigin | None = None,
+        receipt_writes_enabled: bool = True,
+        group_lifecycle_events_enabled: bool = False,
+    ) -> None:
+        self.session = (
+            session
+            if isinstance(session, AsyncCassandraSession)
+            else AsyncCassandraSession(session)
+        )
+        self.direct = CassandraDirectDialogs(self.session)
+        self.saved = CassandraSavedDialogs(self.session)
+        self.messages = CassandraMessages(
+            self.session,
+            origin=origin,
+            group_lifecycle_events_enabled=group_lifecycle_events_enabled,
+        )
+        self.views = self.messages.views
+        self.attachments = TextOnlyAttachments()
+        self.groups = self.views.groups
+        self.send_direct = SendDirectMessageHandler(
+            self.direct, self.messages, self.attachments, utc_now, uuid7
+        )
+        self.send_saved = SendSavedMessageHandler(
+            self.saved, self.messages, self.attachments, utc_now, uuid7
+        )
+        self.send_group = SendGroupMessageHandler(
+            CassandraGroupSends(self.messages), utc_now, uuid7, self.attachments
+        )
+        self.send_message = SendMessageFacadeHandler(
+            self.groups, self.send_direct, self.send_group, self.send_saved
+        )
+        self.get_dialog_kind = GetDialogKindHandler(
+            self.direct, self.saved, self.groups
+        )
+        self.advance_receipt = AdvanceReceiptFacadeHandler(
+            self.groups,
+            AdvanceDirectReceiptHandler(
+                self.direct,
+                self.messages,
+                self.messages.direct_receipts,
+                utc_now,
+                uuid7,
+                complete_projection=self.messages.direct_receipts.complete_projection,
+            ),
+            AdvanceGroupReceiptHandler(self.messages.group_receipts, utc_now, uuid7),
+            dialog_access=self.get_dialog_kind,
+            enabled=receipt_writes_enabled,
+        )
+
+    async def validate_schema(self, *, require_command_origin: bool = False) -> None:
+        page = await self.session.execute(
+            "SELECT table_name FROM system_schema.tables WHERE keyspace_name=%s",
+            (self.session.keyspace,),
+        )
+        tables = {
+            _Table.model_validate(row, from_attributes=True).table_name
+            for row in page.current_rows
+        }
+        if not tables >= REQUIRED_TABLES:
+            raise StorageUnavailableError("Messages migrations are required")
+        columns = (
+            "acceptance, command_origin" if require_command_origin else "acceptance"
+        )
+        await self.session.execute(
+            f"SELECT {columns} FROM message_sends WHERE sender_id=%s AND client_message_id=%s",
+            (uuid7(), uuid7()),
+        )
+
+
+class MessagingRuntime(MessageWrites):
     def __init__(
         self,
         session: Session | AsyncCassandraSession,
@@ -150,26 +231,23 @@ class MessagingRuntime:
         profiles: MemberProfilesProtocol | None = None,
         *,
         message_delete_enabled: bool = True,
+        receipt_writes_enabled: bool = True,
+        group_lifecycle_events_enabled: bool = False,
     ) -> None:
-        self.session = (
-            session
-            if isinstance(session, AsyncCassandraSession)
-            else AsyncCassandraSession(session)
+        super().__init__(
+            session,
+            receipt_writes_enabled=receipt_writes_enabled,
+            group_lifecycle_events_enabled=group_lifecycle_events_enabled,
         )
+        self._receipt_writes_enabled = receipt_writes_enabled
         self.verifier = verifier
         self.cursors = cursors
-        self.direct = CassandraDirectDialogs(self.session)
-        self.saved = CassandraSavedDialogs(self.session)
-        self.messages = CassandraMessages(self.session)
-        self.views = self.messages.views
         self.create_direct = CreateDirectDialogHandler(
             self.direct, self.views, identity, utc_now, uuid7
         )
         self.create_saved = CreateSavedDialogHandler(
             self.saved, self.views, identity, utc_now, uuid7
         )
-        attachments = TextOnlyAttachments()
-        self.groups = self.views.groups
         self.edit_message = EditMessageTextHandler(self.messages.changes, utc_now)
         self.delete_message = DeleteMessageHandler(
             self.messages.changes, utc_now, enabled=message_delete_enabled
@@ -189,36 +267,9 @@ class MessagingRuntime:
             self.groups,
             self.views,
             identity,
-            attachments,
+            self.attachments,
             utc_now,
             complete_projection=self.groups.complete_creation_projection,
-        )
-        self.send_direct = SendDirectMessageHandler(
-            self.direct, self.messages, attachments, utc_now, uuid7
-        )
-        self.send_saved = SendSavedMessageHandler(
-            self.saved, self.messages, attachments, utc_now, uuid7
-        )
-        self.send_group = SendGroupMessageHandler(
-            CassandraGroupSends(self.messages), utc_now, uuid7, attachments
-        )
-        self.send_message = SendMessageFacadeHandler(
-            self.groups, self.send_direct, self.send_group, self.send_saved
-        )
-        self.get_dialog_kind = GetDialogKindHandler(
-            self.direct, self.saved, self.groups
-        )
-        self.advance_receipt = AdvanceReceiptFacadeHandler(
-            self.groups,
-            AdvanceDirectReceiptHandler(
-                self.direct,
-                self.messages,
-                self.messages.direct_receipts,
-                utc_now,
-                uuid7,
-            ),
-            AdvanceGroupReceiptHandler(self.messages.group_receipts, utc_now, uuid7),
-            dialog_access=self.get_dialog_kind,
         )
         self.get_dialog_by_id = GetDialogByIdHandler(
             self.get_dialog_kind, self.views, profiles
@@ -237,23 +288,6 @@ class MessagingRuntime:
         self.get_dialog_list = GetDialogListHandler(self.views)
         self.get_sync_events = GetSyncEventsHandler(self.views)
 
-    async def validate_schema(self) -> None:
-        page = await self.session.execute(
-            "SELECT table_name FROM system_schema.tables WHERE keyspace_name=%s",
-            (self.session.keyspace,),
-        )
-        tables = {
-            _Table.model_validate(row, from_attributes=True).table_name
-            for row in page.current_rows
-        }
-        if not tables >= REQUIRED_TABLES:
-            raise StorageUnavailableError("Messages migrations are required")
-        # Compilation also confirms the new send archive column exists.
-        await self.session.execute(
-            "SELECT acceptance FROM message_sends WHERE sender_id=%s AND client_message_id=%s",
-            (uuid7(), uuid7()),
-        )
-
     async def ready(self) -> bool:
         try:
             await self.validate_schema()
@@ -265,7 +299,9 @@ class MessagingRuntime:
         delay = interval
         while True:
             try:
-                repaired = await self.messages.repair_pending(limit=32)
+                repaired = await self.messages.repair_pending(
+                    limit=32, recover_receipts=self._receipt_writes_enabled
+                )
             except StorageUnavailableError:
                 repaired = 0
                 logger.warning("message recovery unavailable")
@@ -305,6 +341,8 @@ async def messaging_runtime(
             cursors,
             HTTPMemberProfiles(profile_client),
             message_delete_enabled=settings.message_delete_enabled,
+            receipt_writes_enabled=settings.receipt_writes_enabled,
+            group_lifecycle_events_enabled=settings.group_lifecycle_events_enabled,
         )
         await runtime.validate_schema()
         task = asyncio.create_task(

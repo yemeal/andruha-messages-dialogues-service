@@ -8,6 +8,16 @@ from app.domain.exceptions.messages import InvalidMessageTextError
 from app.domain.limits import MAX_MESSAGE_TEXT_LENGTH
 
 
+def normalize_message_text(value: str) -> str:
+    """Приводит текст к NFC, единым переводам строк и убирает краевые пробелы."""
+    return (
+        unicodedata.normalize("NFC", value)
+        .replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .strip()
+    )
+
+
 class MessageText(DomainModel):
     """
     Нормализованный и проверенный текст сообщения.
@@ -28,12 +38,7 @@ class MessageText(DomainModel):
         if not isinstance(value, str):
             raise InvalidMessageTextError()
 
-        # Unicode NFC
-        normalized = unicodedata.normalize("NFC", value)
-        # Newlines
-        normalized = normalized.replace("\r\n", "\n").replace("\r", "\n")
-        # Удаление пробелов и переводов строк на краях сообщения
-        normalized = normalized.strip()
+        normalized = normalize_message_text(value)
 
         # Запрет пустых сообщений (включая состоящие только из пробелов)
         if not normalized:
@@ -46,9 +51,7 @@ class MessageText(DomainModel):
 
     @classmethod
     def from_str(cls, value: str) -> Self:
-        """
-        Фабрика создания объекта текста сообщения из строки.
-        """
+        """Нормализует и проверяет текст сообщения из строки."""
         return cls(value=value)
 
     def __str__(self) -> str:

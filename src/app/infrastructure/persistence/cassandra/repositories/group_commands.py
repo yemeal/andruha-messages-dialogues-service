@@ -56,6 +56,7 @@ MEMBERSHIP_INTENT = TypeAdapter(GroupMembershipIntent)
 METADATA_INTENT = TypeAdapter(GroupMetadataIntent)
 OWNERSHIP_INTENT = TypeAdapter(GroupOwnershipIntent)
 MAX_WORKING_COMMANDS = 256
+_CREATION_FANOUT_ROW = "checkpoint:group-create"
 
 
 def watermark_key(reader_id: UUID) -> str:
@@ -230,6 +231,13 @@ class CassandraGroupCommands:
             else None
         )
 
+    @storage_boundary
+    async def archived_command(
+        self, dialog_id: UUID, command_id: UUID
+    ) -> _Acceptance | None:
+        """Читает результат команды после завершения её обязательных проекций."""
+        return await self._archived(dialog_id, command_id)
+
     async def archive_command(
         self, dialog_id: UUID, head: _GroupRevision, key: str, record: _Acceptance
     ) -> bool:
@@ -291,10 +299,31 @@ class CassandraGroupCommands:
             for batch in batched(recipients, GROUP_READ_CONCURRENCY, strict=False):
                 await publish(batch)
             return
+        await self._publish_tracked_batches(
+            dialog_id, "command:" + str(command_id), recipients, publish
+        )
+
+    @storage_boundary
+    async def publish_creation_in_batches(
+        self,
+        dialog_id: UUID,
+        recipients: tuple[UUID, ...],
+        publish: Callable[[tuple[UUID, ...]], Awaitable[None]],
+    ) -> None:
+        await self._publish_tracked_batches(
+            dialog_id, _CREATION_FANOUT_ROW, recipients, publish
+        )
+
+    async def _publish_tracked_batches(
+        self,
+        dialog_id: UUID,
+        row_key: str,
+        recipients: tuple[UUID, ...],
+        publish: Callable[[tuple[UUID, ...]], Awaitable[None]],
+    ) -> None:
         if not recipients:
             return
 
-        row_key = "command:" + str(command_id)
         for _ in range(MAX_ATTEMPTS):
             page = await self._session.execute(
                 _read(
@@ -307,8 +336,22 @@ class CassandraGroupCommands:
             )
             row = page.one()
             if row is None:
-                return
-            progress = _FanoutProgress.model_validate(row, from_attributes=True)
+                if row_key != _CREATION_FANOUT_ROW:
+                    return
+                initialized = await self._session.execute(
+                    _write(
+                        "INSERT INTO canonical_rows (dialog_id, row_key, revision, last_position) "
+                        "VALUES (%s, %s, 1, 0) IF NOT EXISTS",
+                        partition=dialog_id,
+                    ),
+                    (dialog_id, row_key),
+                    timeout=self._timeout,
+                )
+                if not initialized.was_applied:
+                    continue
+                progress = _FanoutProgress(revision=1, last_position=0)
+            else:
+                progress = _FanoutProgress.model_validate(row, from_attributes=True)
             offset = progress.last_position
             for batch in batched(
                 recipients[offset or 0 :], GROUP_READ_CONCURRENCY, strict=False

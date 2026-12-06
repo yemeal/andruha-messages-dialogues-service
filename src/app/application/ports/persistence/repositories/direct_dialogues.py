@@ -16,10 +16,10 @@ class DirectDialogRepositoryProtocol(Protocol):
     async def create_or_get(
         self, candidate: DirectDialog
     ) -> CanonicalDialog[DirectDialog]:
-        """Атомарно возвращает одного сохранённого победителя для A-B и B-A.
+        """
+        Атомарно создаёт или возвращает один диалог для пары в любом порядке.
 
-        ID/created_at проигравшего кандидата никогда не становятся результатом.
-        Неизвестный исход разрешается по канонической записи; если он не
-        установлен, поднимается StorageUnavailableError, а не новый успех.
+        Возвращает ID и время создания сохранённой записи. Если результат записи
+        неизвестен и его нельзя подтвердить, выдаёт `StorageUnavailableError`.
         """
         ...

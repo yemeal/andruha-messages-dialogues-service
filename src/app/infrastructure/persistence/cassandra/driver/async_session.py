@@ -1,4 +1,4 @@
-"""Bridge the driver's callback API to asyncio without blocking request threads."""
+"""Связывает обратные вызовы драйвера Cassandra с циклом событий `asyncio`."""
 
 import asyncio
 from collections.abc import Sequence
@@ -11,7 +11,7 @@ from pydantic import AliasChoices, BaseModel, Field, ValidationError
 
 
 class CassandraSessionClosedError(DriverException):
-    """The connection owner has stopped accepting requests."""
+    """Сеанс Cassandra перестал принимать запросы."""
 
 
 class _ConditionalRow(BaseModel):
@@ -47,7 +47,7 @@ async def await_response(response: ResponseFuture) -> Sequence[object]:
 
 
 class QueryPage:
-    """A single page; iteration never triggers synchronous network pagination."""
+    """Одна страница результата, доступная для обхода без сетевых запросов."""
 
     def __init__(self, result: ResultSet) -> None:
         self.current_rows: tuple[object, ...] = tuple(result.current_rows)
@@ -94,7 +94,7 @@ class AsyncCassandraSession:
         return tuple(host for host in cluster.metadata.all_hosts() if host.is_up)
 
     async def aclose(self) -> None:
-        """Stop admission and drain native requests before the connection owner closes."""
+        """Закрывает приём запросов и ждёт их завершения перед отключением Cassandra."""
         self._closing = True
         if self._requests:
             await asyncio.shield(
@@ -155,7 +155,7 @@ class AsyncCassandraSession:
         max_rows: int,
         timeout: float = 5,
     ) -> tuple[object, ...]:
-        """Read explicitly paged, bounded metadata; never invoke ResultSet iteration."""
+        """Асинхронно читает метаданные страницами с ограничением числа строк."""
         if max_rows < 1:
             raise ValueError("Cassandra row limit must be positive")
         rows: list[object] = []

@@ -1,4 +1,4 @@
-"""FastAPI application factory for the operational HTTP skeleton."""
+"""Фабрика FastAPI-приложения с маршрутами диалогов и проверками состояния."""
 
 from collections.abc import AsyncGenerator
 from contextlib import AsyncExitStack, asynccontextmanager

@@ -27,9 +27,11 @@ async def ensure_dialog_projections(
         for user_id in users:
             await ensure(user_id)
         return
-    # Make the owner's card available before publishing to the other members.
-    await ensure(users[0])
-    for batch in batched(users[1:], GROUP_PROJECTION_CONCURRENCY, strict=False):
+    # При создании карточка владельца должна появиться первой.
+    if users[0] == dialog.owner_id:
+        await ensure(users[0])
+        users = users[1:]
+    for batch in batched(users, GROUP_PROJECTION_CONCURRENCY, strict=False):
         outcomes = await asyncio.gather(
             *(ensure(user_id) for user_id in batch), return_exceptions=True
         )

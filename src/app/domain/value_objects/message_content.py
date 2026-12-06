@@ -16,9 +16,7 @@ from app.domain.value_objects.object_id import ObjectId
 
 class MessageContent(DomainModel):
     """
-    Содержимое сообщения.
-
-    Валидированный текст и идентификаторы вложений; хотя бы одна часть непустая.
+    Проверенный текст и ID вложений. Для сообщения нужна хотя бы одна из этих частей.
     """
 
     text: Annotated[
@@ -60,9 +58,7 @@ class MessageContent(DomainModel):
 
     @classmethod
     def from_text(cls, raw_text: str | MessageText) -> Self:
-        """
-        Фабрика создания содержимого сообщения из строки или готового MessageText.
-        """
+        """Создаёт содержимое сообщения из строки или `MessageText`."""
         if isinstance(raw_text, MessageText):
             return cls(text=raw_text)
         return cls(text=MessageText.from_str(raw_text))
@@ -74,7 +70,7 @@ class MessageContent(DomainModel):
         text: str | MessageText | None = None,
         attachments: Iterable[ObjectId | UUID] = (),
     ) -> Self:
-        """Создаёт текстовое, смешанное или содержащее только вложения сообщение."""
+        """Создаёт содержимое из текста, вложений или обеих частей."""
         return cls.model_validate({"text": text, "attachments": tuple(attachments)})
 
     @property

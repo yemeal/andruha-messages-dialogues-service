@@ -18,10 +18,11 @@ class GetSyncEventsHandler:
             through=query.through,
             limit=query.limit,
         )
-        entries = (
-            batch.items
-            if query.include_receipts
-            else tuple(item for item in batch.items if item.receipt is None)
+        entries = tuple(
+            item
+            for item in batch.items
+            if (query.include_receipts or item.receipt is None)
+            and (query.include_groups or item.send_rejection is None)
         )
         group_entries = tuple(
             item
