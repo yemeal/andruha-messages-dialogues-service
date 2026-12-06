@@ -2,7 +2,7 @@
 
 ## Контекст и архитектурные инварианты
 
-Все задачи бэклога предназначены для автономного выполнения AI-агентом в соответствии с правилами [AGENTS.md](file:///c:/Projects/Andruha/services/messages-dialogues-service/AGENTS.md) и гексагональной архитектурой Andruha:
+Все задачи бэклога предназначены для автономного выполнения AI-агентом в соответствии с правилами [AGENTS.md](../AGENTS.md) и гексагональной архитектурой Andruha:
 - **Изоляция слоёв**: `entrypoints → application → domain`. В application-слое запрещены любые зависимости от транспортных фреймворков (`FastAPI`, `Starlette`), драйверов/ORM (`cassandra`, `sqlalchemy`), внешних клиентов и `core`.
 - **Контракты команд**: Наследование от `BaseCommand[ResultT]`, неизменяемость (`frozen=True`, `extra="forbid"`, `validate_default=True`).
 - **Rich Domain**: Бизнес-правила охраняются доменными агрегатами (`GroupDialog`, `DirectDialog`, `SavedDialog`, `Message`, `ReceiptWatermark`) и политиками (`MessagePostingPolicy`). Application координирует сценарии, порты, проверки в Identity/Object Storage и транзакционность.
@@ -192,7 +192,7 @@ flowchart TD
 ### MD-202: Команда и хэндлер редактирования текста сообщения в группе (`EditGroupMessageTextCommand`)
 - **Тип**: User Story
 - **Приоритет**: Highest
-- **Цель**: Реализовать сценарий редактирования текста сообщения в соответствии с [docs/message-text-editing-2026-09-30.md](file:///c:/Projects/Andruha/services/messages-dialogues-service/docs/message-text-editing-2026-09-30.md).
+- **Цель**: Реализовать сценарий редактирования текста сообщения в соответствии с [docs/message-text-editing-2026-09-30.md](message-text-editing-2026-09-30.md).
 - **Затрагиваемые границы**:
   - `src/app/application/commands/groups/edit_message/` (`command.py`, `handler.py`, `result.py`)
   - `tests/unit/application/groups/test_message_editing_handler.py`
