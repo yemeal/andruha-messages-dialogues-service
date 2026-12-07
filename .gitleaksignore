@@ -1,0 +1,4 @@
+# Synthetic UUID in an outbox fixture.
+bd8f8fbb516cbbf9179877ec263f1a2c60da6d19:tests/unit/application/outbox/test_publisher.py:generic-api-key:94
+# Publication timestamp argument in the Cassandra fanout test.
+bd8f8fbb516cbbf9179877ec263f1a2c60da6d19:tests/integration/cassandra/test_group_fanout.py:generic-api-key:89
