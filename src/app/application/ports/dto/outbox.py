@@ -16,7 +16,7 @@ class OutboxStatus(StrEnum):
 
 
 class OutboxKind(StrEnum):
-    """Класс сообщения: команда участнику или факт для шины"""
+    """Тип записи исходящей очереди — команда или событие."""
 
     COMMAND = "COMMAND"
     EVENT = "EVENT"
@@ -24,13 +24,9 @@ class OutboxKind(StrEnum):
 
 class OutboxMessage(BaseModel):
     """
-    Единая outbox-запись для команд и событий.
+    Запись очереди публикации с полным конвертом команды или события.
 
-    - `topic` - задает роутинг
-    - `key`   - задает порядок сообщений (partition_key)
-    - `kind`  - различает команду и факт (событие)
-    - `type`  - хранит выбранный commandType/eventType
-    - `payload` - полный конверт сообщения
+    Тема и ключ задают маршрут и порядок публикации.
     """
 
     model_config = ConfigDict(frozen=True, from_attributes=True, extra="forbid")

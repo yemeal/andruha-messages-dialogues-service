@@ -1,4 +1,4 @@
-"""Environment-backed bootstrap settings."""
+"""Настройки запуска сервиса из переменных окружения."""
 
 import os
 from functools import lru_cache

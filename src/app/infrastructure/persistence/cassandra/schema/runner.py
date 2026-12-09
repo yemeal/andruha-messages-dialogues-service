@@ -1,4 +1,6 @@
-"""Async CQL migration runner; cql-track supplies file format and checksums."""
+"""
+Асинхронно выполняет CQL-миграции. Формат файлов и контрольные суммы берёт из cql-track.
+"""
 
 import logging
 import time
@@ -45,15 +47,15 @@ type RecordStatus = Literal[
 
 
 class SchemaMigrationBusyError(RuntimeError):
-    """Another job owns the persistent migration lock."""
+    """Блокировка миграций уже принадлежит другому процессу."""
 
 
 class MigrationRecoveryRequiredError(RuntimeError):
-    """An interrupted migration requires inspection and explicit resume."""
+    """Прерванная миграция требует проверки состояния и явного возобновления."""
 
 
 class MigrationStateUnknownError(RuntimeError):
-    """A tracking or lock write could not be confirmed."""
+    """Хранилище не подтвердило запись состояния миграции или блокировки."""
 
 
 @dataclass(frozen=True)

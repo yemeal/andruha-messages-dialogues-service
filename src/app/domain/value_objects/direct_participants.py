@@ -33,9 +33,7 @@ class DirectParticipants(DomainModel):
 
     @classmethod
     def from_user_ids(cls, first: UUID, second: UUID) -> Self:
-        """
-        Фабричный метод создания пары участников по их UUID.
-        """
+        """Создаёт каноническую пару по UUID участников."""
         return cls(first=first, second=second)
 
     def __contains__(self, user_id: UUID) -> bool:
@@ -53,9 +51,7 @@ class DirectParticipants(DomainModel):
 
     @property
     def as_set(self) -> frozenset[UUID]:
-        """
-        Возвращает участников в виде неизменяемого множества (frozenset).
-        """
+        """Возвращает участников неизменяемым множеством."""
         return frozenset((self.first, self.second))
 
     def peer_of(self, user_id: UUID) -> UUID:
@@ -71,7 +67,7 @@ class DirectParticipants(DomainModel):
     @model_validator(mode="before")
     @classmethod
     def _canonicalize_input(cls, value: object) -> object:
-        """Нормализует отдельные входные данные до создания frozen-состояния."""
+        """Упорядочивает UUID участников перед созданием неизменяемой пары."""
         if isinstance(value, Mapping):
             values = dict(value)
         else:

@@ -14,23 +14,29 @@ class ConcurrentModificationError(ApplicationError):
 
 
 class GroupReadConflictError(ApplicationError):
-    """Данные нельзя прочитать на ожидаемой ревизии; нужна новая попытка."""
+    """Хранилище не подтвердило ожидаемую ревизию группы. Нужна новая попытка."""
 
 
 class GroupCreationConflictError(ApplicationError):
-    """Create operation ID was already accepted with another intent."""
+    """Операция создания с этим идентификатором уже принята с другими параметрами."""
 
 
 class GroupMembershipConflictError(ApplicationError):
-    """command_id команды состава уже принят с другим намерением."""
+    """
+    Команда изменения состава с этим `command_id` уже принята с другими параметрами.
+    """
 
 
 class GroupMetadataConflictError(ApplicationError):
-    """command_id команды метаданных уже принят с другим намерением."""
+    """
+    Команда изменения метаданных с этим `command_id` уже принята с другими параметрами.
+    """
 
 
 class GroupOwnershipConflictError(ApplicationError):
-    """command_id команды смены владельца уже принят с другим намерением."""
+    """
+    Команда передачи владения с этим `command_id` уже принята с другими параметрами.
+    """
 
 
 class CannotTransferOwnershipToSelfError(ApplicationError):
@@ -44,19 +50,21 @@ class MessageNotFoundError(ApplicationError):
 
 
 class MessageSendConflictError(ApplicationError):
-    """Ключ отправки конфликтует с неизменяемыми полями или исходным текстом."""
+    """Ключ отправки уже занят сообщением с несовместимым содержимым или атрибутами."""
 
 
 class MessageEditConflictError(ApplicationError):
-    """Edit command ID was already accepted with another intent."""
+    """
+    Команда редактирования с этим идентификатором уже принята с другими параметрами.
+    """
 
 
 class MessageVersionConflictError(ApplicationError):
-    """The message no longer has the version required by the edit."""
+    """Сохранённая версия сообщения отличается от ожидаемой для редактирования."""
 
 
 class InvalidGroupCasRetryAttemptsError(ApplicationError):
-    """Предел CAS-попыток повтора групповой команды должен быть >= 1."""
+    """Для условной записи групповой команды требуется хотя бы одна попытка."""
 
     def __init__(self, max_attempts: int) -> None:
         self.max_attempts = max_attempts

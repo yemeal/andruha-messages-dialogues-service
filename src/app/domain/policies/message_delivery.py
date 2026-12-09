@@ -18,11 +18,10 @@ if TYPE_CHECKING:
 
 class MessageDeliveryStatus(StrEnum):
     """
-    Статус доставки сообщения с точки зрения получателя.
+    Статус сохранённого сообщения для получателя.
 
-    - SENT: сообщение надёжно сохранено сервером.
-    - DELIVERED: получатель подтвердил доставку до границы, включающей данное сообщение.
-    - READ: получатель подтвердил прочтение до границы, включающей данное сообщение.
+    `SENT` означает сохранение на сервере. `DELIVERED` и `READ` означают, что
+    подтверждённая граница доставки или прочтения включает сообщение.
     """
 
     SENT = "SENT"
@@ -31,9 +30,7 @@ class MessageDeliveryStatus(StrEnum):
 
 
 class MessageDeliveryPolicy:
-    """
-    Чистая доменная политика вычисления статуса доставки сообщения по ватермарке получателя.
-    """
+    """Определяет статус доставки по подтверждениям получателя."""
 
     @staticmethod
     def calculate_status(
@@ -43,11 +40,7 @@ class MessageDeliveryPolicy:
         dialog: ReceiptDialog,
         recipient_id: UUID,
     ) -> MessageDeliveryStatus:
-        """
-        Вычисляет статус уже сохранённого сообщения по подтверждениям получателя.
-
-        Durable сохранение — предусловие application: политика не обращается к БД.
-        """
+        """Вычисляет статус сохранённого сообщения по границам подтверждений."""
         if dialog.id != message.dialog_id or (
             watermark is not None and watermark.dialog_id != message.dialog_id
         ):
@@ -86,9 +79,7 @@ class MessageDeliveryPolicy:
         dialog: ReceiptDialog,
         recipient_id: UUID,
     ) -> MessageDeliveryStatus:
-        """
-        Псевдоним calculate_status для соответствия спецификации доменной модели.
-        """
+        """Возвращает статус сообщения через `calculate_status`."""
         return cls.calculate_status(
             message, watermark, dialog=dialog, recipient_id=recipient_id
         )

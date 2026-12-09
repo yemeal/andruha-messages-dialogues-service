@@ -78,6 +78,23 @@ class MessageChangePayload(BaseEventModel):
     is_deleted: bool
 
 
+type GroupLifecycleType = Literal[
+    "group.created",
+    "group.members_changed",
+    "group.member_removed",
+    "group.member_left",
+    "group.renamed",
+    "group.ownership_transferred",
+]
+
+
+class GroupLifecyclePayload(BaseEventModel):
+    target_user_id: UUID
+    dialog_id: UUID
+    group_version: int = Field(ge=1)
+    change_type: GroupLifecycleType
+
+
 class ReceiptWatermarkAdvancedPayload(BaseEventModel):
     """Полезная нагрузка события receipt.watermark_advanced.v1."""
 

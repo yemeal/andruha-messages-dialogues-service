@@ -94,13 +94,14 @@ class CreateGroupDialogHandler:
             raise StorageUnavailableError("Accepted group is not available")
         group = snapshot.dialog
         group.require_can_read(command.actor_id)
-        projection_users = (
-            group.owner_id,
-            *(uid for uid in sorted(group.members) if uid != group.owner_id),
-        )
-        await ensure_dialog_projections(self._projections, group, projection_users)
         if self._complete_projection is not None:
             await self._complete_projection(accepted)
+        else:
+            projection_users = (
+                group.owner_id,
+                *sorted(group.members - {group.owner_id}),
+            )
+            await ensure_dialog_projections(self._projections, group, projection_users)
 
         return CreateGroupDialogResult(
             dialog=accepted.result,

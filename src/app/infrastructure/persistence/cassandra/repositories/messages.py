@@ -3,12 +3,15 @@
 import asyncio
 from contextlib import suppress
 from itertools import batched
+from typing import NamedTuple
 from uuid import UUID
 
+import structlog
 from cassandra.cluster import Session
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from app.application.events.factory import EventFactory
+from app.application.events.origin import CommandOrigin
 from app.application.exceptions.dependencies import StorageUnavailableError
 from app.application.exceptions.groups import (
     GroupReadConflictError,
@@ -21,6 +24,7 @@ from app.domain.aggregates.group_dialog import GroupDialog
 from app.domain.aggregates.message import Message
 from app.domain.aggregates.saved_dialog import SavedDialog
 from app.domain.exceptions.groups import NotGroupMemberError
+from app.domain.value_objects.message_content import MessageContent
 from app.domain.value_objects.message_position import MessagePosition
 from app.domain.value_objects.message_send_key import MessageSendKey
 from app.infrastructure.persistence.cassandra.driver.async_session import (
@@ -40,7 +44,10 @@ from app.infrastructure.persistence.cassandra.projections.views import (
     CassandraMessageViews,
 )
 from app.infrastructure.persistence.cassandra.recovery.outbox import CassandraOutbox
-from app.infrastructure.persistence.cassandra.recovery.work import CassandraWork
+from app.infrastructure.persistence.cassandra.recovery.work import (
+    CassandraWork,
+    WorkItem,
+)
 from app.infrastructure.persistence.cassandra.repositories.direct_receipts import (
     CassandraDirectReceipts,
 )
@@ -60,6 +67,7 @@ from app.infrastructure.persistence.cassandra.repositories.message_changes impor
 
 MAX_SEND_ATTEMPTS = 32
 MAX_WORKING_COMMANDS = 256
+logger = structlog.get_logger(__name__)
 
 
 class _Head(BaseModel):
@@ -73,6 +81,13 @@ class _Head(BaseModel):
 class _Reservation(BaseModel):
     payload: str
     acceptance: str | None
+    command_origin: str | None = Field(default=None)
+
+
+class _ReservedSend(NamedTuple):
+    message: Message
+    archived: bool
+    origin: CommandOrigin | None
 
 
 class _HistoryHead(BaseModel):
@@ -114,6 +129,8 @@ class CassandraMessages:
         session: Session | AsyncCassandraSession,
         *,
         timeout_seconds: float = 5,
+        origin: CommandOrigin | None = None,
+        group_lifecycle_events_enabled: bool = False,
     ) -> None:
         self.session = (
             session
@@ -121,11 +138,17 @@ class CassandraMessages:
             else AsyncCassandraSession(session)
         )
         self.timeout = timeout_seconds
-        self.views = CassandraMessageViews(self.session)
-        self.changes = CassandraMessageChanges(self.views)
+        self._origin = origin
         self.outbox = CassandraOutbox(self.session)
-        self.direct_receipts = CassandraDirectReceipts(self.views, self.outbox)
-        self.group_receipts = CassandraGroupReceipts(self)
+        self.views = CassandraMessageViews(
+            self.session,
+            group_outbox=self.outbox if group_lifecycle_events_enabled else None,
+        )
+        self.changes = CassandraMessageChanges(self.views)
+        self.direct_receipts = CassandraDirectReceipts(
+            self.views, self.outbox, origin=origin
+        )
+        self.group_receipts = CassandraGroupReceipts(self, origin=origin)
         self.work = CassandraWork(self.session, kind="sends")
         self.events = EventFactory()
 
@@ -144,10 +167,11 @@ class CassandraMessages:
             raise StorageUnavailableError("Canonical dialog is missing")
         return _Head.model_validate(row, from_attributes=True)
 
-    async def _reservation(self, key: MessageSendKey) -> tuple[Message, bool] | None:
+    async def _reservation(self, key: MessageSendKey) -> _ReservedSend | None:
         result = await self.session.execute(
             serial_read(
-                "SELECT payload, acceptance FROM message_sends "
+                # Точечное чтение сохраняет origin при ремонте Kafka SEND и работает на V006.
+                "SELECT * FROM message_sends "
                 "WHERE sender_id=%s AND client_message_id=%s"
             ),
             (key.sender_id, key.client_message_id.value),
@@ -160,7 +184,12 @@ class CassandraMessages:
         message = Message.model_validate_json(record.payload)
         if message.send_key != key:
             raise StorageUnavailableError("Send reservation identity is inconsistent")
-        return message, record.acceptance is not None
+        origin = (
+            CommandOrigin.model_validate_json(record.command_origin)
+            if record.command_origin is not None
+            else None
+        )
+        return _ReservedSend(message, record.acceptance is not None, origin)
 
     async def _archived(self, key: MessageSendKey) -> SendAcceptance | None:
         page = await self.session.execute(
@@ -196,8 +225,50 @@ class CassandraMessages:
     async def _accepted(self, message: Message) -> SendAcceptance | None:
         return await self._working(message) or await self._archived(message.send_key)
 
+    @storage_boundary
+    async def send_event_ids(
+        self, dialog_id: UUID, key: MessageSendKey
+    ) -> tuple[UUID, ...]:
+        """Возвращает события завершённой отправки из сохранённой acceptance."""
+        accepted = await self._archived(key)
+        if accepted is None or accepted.message.dialog_id != dialog_id:
+            raise StorageUnavailableError("Send acceptance is not available")
+        return self._event_ids(accepted)
+
+    @storage_boundary
+    async def recover_send_event_ids(
+        self, dialog_id: UUID, key: MessageSendKey, content: MessageContent
+    ) -> tuple[UUID, ...] | None:
+        """Восстанавливает уже принятое сообщение для повторной доставки Kafka."""
+        reservation = await self._reservation(key)
+        if reservation is None:
+            return None
+        accepted = await self._accepted(reservation.message)
+        if accepted is None:
+            return None
+        current = await self._current_send(accepted.message)
+        if not current.matches_send(dialog_id, key, content):
+            raise MessageSendConflictError()
+        if not reservation.archived:
+            await self._complete(accepted, task_key=send_identity(key))
+        return self._event_ids(accepted)
+
+    @staticmethod
+    def _event_ids(accepted: SendAcceptance) -> tuple[UUID, ...]:
+        return (
+            *(event.id for event in accepted.events),
+            *(
+                accepted.recipient_event(user).id
+                for user in accepted.group_recipients or ()
+            ),
+        )
+
     async def _accept(
-        self, reserved: Message, expected_revision: int | None = None
+        self,
+        reserved: Message,
+        expected_revision: int | None = None,
+        *,
+        origin: CommandOrigin | None,
     ) -> Message:
         task_key = send_identity(reserved.send_key)
         if expected_revision is not None:
@@ -240,11 +311,16 @@ class CassandraMessages:
                 if isinstance(dialog, GroupDialog)
                 else None
             )
+            correlation_id = (
+                origin.correlation_id if origin else message.client_message_id.value
+            )
+            causation_id = origin.command_id if origin else None
             template = (
                 self.events.create_message_created_batch(
                     message=message,
                     recipient_ids=group_users[:1],
-                    correlation_id=message.client_message_id.value,
+                    correlation_id=correlation_id,
+                    causation_id=causation_id,
                     occurred_at=message.created_at,
                 )[0]
                 if group_users
@@ -257,13 +333,15 @@ class CassandraMessages:
                 events=(
                     self.events.create_message_persisted(
                         message=message,
-                        correlation_id=message.client_message_id.value,
+                        correlation_id=correlation_id,
+                        causation_id=causation_id,
                         occurred_at=message.created_at,
                     ),
                     *self.events.create_message_created_batch(
                         message=message,
                         recipient_ids=recipients,
-                        correlation_id=message.client_message_id.value,
+                        correlation_id=correlation_id,
+                        causation_id=causation_id,
                         occurred_at=message.created_at,
                     ),
                 ),
@@ -436,9 +514,9 @@ class CassandraMessages:
     async def get_by_send_key(self, send_key: MessageSendKey) -> Message | None:
         try:
             record = await self._reservation(send_key)
-            if record is None or not record[1]:
+            if record is None or not record.archived:
                 return None
-            return await self._current_send(record[0])
+            return await self._current_send(record.message)
         except (*DRIVER_ERRORS, ValidationError) as error:
             raise StorageUnavailableError("Send read unavailable") from error
 
@@ -449,10 +527,9 @@ class CassandraMessages:
         record = await self._reservation(key)
         if record is None:
             return None
-        reserved, archived = record
-        if reserved.dialog_id != dialog_id:
+        if record.message.dialog_id != dialog_id:
             raise MessageSendConflictError()
-        return await self._current_send(reserved) if archived else None
+        return await self._current_send(record.message) if record.archived else None
 
     async def get_last_position(self, dialog_id: UUID) -> int:
         try:
@@ -471,33 +548,41 @@ class CassandraMessages:
             raise MessageSendConflictError()
         try:
             applied = False
+            columns = "sender_id, client_message_id, payload"
+            placeholders = "%s, %s, %s"
+            values = (
+                idempotency_key.sender_id,
+                idempotency_key.client_message_id.value,
+                message.model_dump_json(),
+            )
+            if self._origin is not None:
+                columns += ", command_origin"
+                placeholders += ", %s"
+                values = (*values, self._origin.model_dump_json())
             with suppress(*DRIVER_ERRORS):
                 page = await self.session.execute(
                     conditional_write(
-                        "INSERT INTO message_sends (sender_id, client_message_id, payload) "
-                        "VALUES (%s, %s, %s) IF NOT EXISTS"
+                        f"INSERT INTO message_sends ({columns}) "
+                        f"VALUES ({placeholders}) IF NOT EXISTS"
                     ),
-                    (
-                        idempotency_key.sender_id,
-                        idempotency_key.client_message_id.value,
-                        message.model_dump_json(),
-                    ),
+                    values,
                     timeout=self.timeout,
                 )
                 applied = page.was_applied
             reserved = message
+            origin = self._origin
             if not applied:
                 record = await self._reservation(idempotency_key)
                 if record is None:
                     raise StorageUnavailableError("Send reservation outcome is unknown")
-                reserved, archived = record
+                reserved, archived, origin = record
                 if archived:
                     current = await self._current_send(reserved)
                     require_same_send(current, message)
                     return current
                 current = await self.views.get_message(reserved.dialog_id, reserved.id)
                 require_same_send(current or reserved, message)
-            return await self._accept(reserved, expected_revision)
+            return await self._accept(reserved, expected_revision, origin=origin)
         except (*DRIVER_ERRORS, ValidationError) as error:
             raise StorageUnavailableError("Message storage unavailable") from error
 
@@ -508,36 +593,48 @@ class CassandraMessages:
             dialog_id, message_id, at_revision=at_revision
         )
 
-    @storage_boundary
-    async def repair_pending(self, *, limit: int = 32) -> int:
-        repaired = await self.views.groups.repair_pending(limit)
-        repaired += await self.changes.repair_pending(limit)
-        repaired += await self.direct_receipts.repair_pending(limit)
-        repaired += await self.group_receipts.repair_pending(limit)
-        for task in await self.work.pending(limit=limit):
-            key = MessageSendKey.model_validate_json(task.payload)
-            record = await self._reservation(key)
-            if record is None:
-                raise StorageUnavailableError("Recovery reservation is missing")
-            reserved, _ = record
-            _, separator, revision = task.row_key.partition("@")
+    async def repair_pending(
+        self, *, limit: int = 32, recover_receipts: bool = True
+    ) -> int:
+        queues = [
+            ("group_changes", self.views.groups.repair_pending),
+            ("message_changes", self.changes.repair_pending),
+        ]
+        if recover_receipts:
+            queues.extend(
+                (
+                    ("direct_receipts", self.direct_receipts.repair_pending),
+                    ("group_receipts", self.group_receipts.repair_pending),
+                )
+            )
+        repaired = 0
+        for name, repair in queues:
             try:
-                await self._accept(reserved, int(revision) if separator else None)
-            except NotGroupMemberError:
-                # Legacy tasks can lack a revision suffix. Revoked membership
-                # fences acceptance while the original send key stays reserved.
-                await self.work.remove(task.row_key.removeprefix("task:"), task.payload)
-            except GroupReadConflictError:
-                # Foreground commands retry on the new membership snapshot.
-                # A worker can resume only if that membership still permits sending.
-                current = await self.views.groups.get_by_id(reserved.dialog_id)
-                if current is not None and reserved.sender_id in current.dialog:
-                    try:
-                        await self._accept(reserved, current.revision)
-                    except GroupReadConflictError:
-                        continue
-            repaired += 1
-        return repaired
+                repaired += await repair(limit)
+            except StorageUnavailableError:
+                logger.warning("message_repair_queue_unavailable", queue=name)
+        return repaired + await self.work.repair(
+            limit, self._repair_send, raise_if_unavailable=True
+        )
+
+    async def _repair_send(self, task: WorkItem) -> None:
+        key = MessageSendKey.model_validate_json(task.payload)
+        record = await self._reservation(key)
+        if record is None:
+            raise StorageUnavailableError("Recovery reservation is missing")
+        reserved = record.message
+        _, separator, revision = task.row_key.partition("@")
+        try:
+            await self._accept(
+                reserved, int(revision) if separator else None, origin=record.origin
+            )
+        except NotGroupMemberError:
+            # У старых задач нет ревизии в ключе. Резервация отправки остаётся.
+            await self.work.remove(task.row_key.removeprefix("task:"), task.payload)
+        except GroupReadConflictError:
+            current = await self.views.groups.get_by_id(reserved.dialog_id)
+            if current is not None and reserved.sender_id in current.dialog:
+                await self._accept(reserved, current.revision, origin=record.origin)
 
     @storage_boundary
     async def history(

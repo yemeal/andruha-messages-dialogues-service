@@ -10,6 +10,6 @@ class DialogKind(StrEnum):
 
 
 class DialogLookupProtocol(Protocol):
-    """Легковесный запрос типа диалога по его ID для маршрутизации команд."""
+    """Определяет тип диалога по ID для выбора обработчика команды."""
 
     async def get_dialog_kind(self, dialog_id: UUID) -> DialogKind | None: ...

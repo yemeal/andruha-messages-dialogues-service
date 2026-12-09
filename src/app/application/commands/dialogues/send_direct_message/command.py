@@ -9,7 +9,7 @@ from app.application.commands.dialogues.send_direct_message.result import (
 
 
 class SendDirectMessageCommand(BaseCommand[SendDirectMessageResult]):
-    """Команда отправки сообщения в личный (1:1) диалог."""
+    """Отправка сообщения в личный диалог."""
 
     dialog_id: UUID
     actor_id: UUID

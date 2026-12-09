@@ -1,1 +1,1 @@
-"""Trusted access-token verification adapters."""
+"""Адаптеры проверки токенов доступа."""

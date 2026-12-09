@@ -1,4 +1,6 @@
-"""Async connection scope; only native connect/shutdown use a lifecycle executor."""
+"""
+Асинхронная работа с Cassandra. Открытие и закрытие выполняются в отдельном потоке.
+"""
 
 import asyncio
 import ssl

@@ -5,7 +5,7 @@ from app.domain.limits import MAX_MESSAGE_TEXT_LENGTH
 
 
 class InvalidClientMessageIdVersionError(DomainError):
-    """Клиентский токен идемпотентности обязан быть UUIDv7."""
+    """Идентификатор отправки должен быть UUIDv7."""
 
     default_message: ClassVar[str] = "Client message ID must be a UUIDv7"
 
@@ -39,7 +39,7 @@ class MessageDeletedError(DomainError):
 
 
 class InvalidMessageEditMetadataError(DomainError):
-    """Версия сообщения и наличие времени редактирования должны согласовываться."""
+    """Версия сообщения не согласуется со временем редактирования."""
 
     default_message: ClassVar[str] = (
         "Message edit version and timestamp are inconsistent"
@@ -67,7 +67,7 @@ class PositionDialogMismatchError(DomainError):
 
 
 class WatermarkDialogMismatchError(DomainError):
-    """Попытка рассчитать статус сообщения по ватермарке чужого диалога."""
+    """Границы подтверждений относятся к другому диалогу."""
 
     default_message: ClassVar[str] = (
         "Watermark dialog ID does not match message dialog ID"
@@ -75,7 +75,7 @@ class WatermarkDialogMismatchError(DomainError):
 
 
 class WatermarkRecipientMismatchError(DomainError):
-    """Попытка рассчитать статус сообщения по ватермарке другого пользователя."""
+    """Границы подтверждений принадлежат другому получателю."""
 
     default_message: ClassVar[str] = (
         "Watermark user ID does not match the requested recipient"

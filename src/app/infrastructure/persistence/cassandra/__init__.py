@@ -1,1 +1,1 @@
-"""Native Cassandra adapters and versioned schema operations."""
+"""Адаптеры Cassandra и управление версиями её схемы."""

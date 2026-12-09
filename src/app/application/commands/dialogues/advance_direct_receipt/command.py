@@ -13,7 +13,7 @@ class ReceiptKind(StrEnum):
 
 
 class AdvanceDirectReceiptCommand(BaseCommand[AdvanceDirectReceiptResult]):
-    """Команда продвижения границы доставки или прочтения в 1:1 личном диалоге."""
+    """Подтверждение доставки или прочтения входящего сообщения в личном диалоге."""
 
     dialog_id: UUID
     actor_id: UUID

@@ -1,4 +1,4 @@
-"""Pure ASGI middleware for the request correlation boundary."""
+"""Промежуточный слой ASGI для сквозной идентификации HTTP-запросов."""
 
 import asyncio
 import re
@@ -37,7 +37,7 @@ def _default_internal_error_response() -> Response:
 
 
 class RequestIdMiddleware:
-    """Bind, return, log, and always clear one safe request ID."""
+    """Добавляет ID запроса в ответ и журнал, очищает контекст при завершении."""
 
     def __init__(
         self,

@@ -14,9 +14,9 @@
 ## 1. Основания и границы работы
 
 Приоритет для последовательности работ —
-[план от 18 сентября](../../../docs/product-development-plan-2026-09-18.md).
+[план от 18 сентября](https://github.com/yemeal/andruha-messenger/blob/main/docs/product-development-plan-2026-09-18.md).
 Для Kafka wire-format — фактические JSON Schema в корневом `contracts/`.
-[Handbook Messages](../../../docs/developer-handbook/03-messages-dialogues-cassandra.md)
+[Handbook Messages](https://github.com/yemeal/andruha-messenger/blob/main/docs/developer-handbook/03-messages-dialogues-cassandra.md)
 используется с поправками из раздела 10 этого проекта.
 
 Исходная база проекта от 18 сентября:

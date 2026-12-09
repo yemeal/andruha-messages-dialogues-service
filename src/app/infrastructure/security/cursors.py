@@ -1,4 +1,6 @@
-"""Signed continuations bind actor, resource, ordering, snapshot and expiry."""
+"""
+Подписанный курсор фиксирует пользователя, ресурс, границы выборки и срок действия.
+"""
 
 import base64
 import hashlib

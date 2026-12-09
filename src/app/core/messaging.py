@@ -11,6 +11,10 @@ class MessagingSettings(BaseSettings):
 
     enabled: bool = Field(default=False)
     message_delete_enabled: bool = Field(default=False)
+    receipt_writes_enabled: bool = Field(default=False)
+    group_lifecycle_events_enabled: bool = Field(default=False)
+    send_rejection_sync_enabled: bool = Field(default=False)
+    command_result_publish_enabled: bool = Field(default=False)
     cassandra_config: Path = Field(default=Path("cqltrack.yml"))
     profile_url: str = Field(default="http://user-profile-service:8002")
     identity_url: str = Field(default="http://identity-service:8001")

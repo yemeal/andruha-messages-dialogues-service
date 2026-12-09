@@ -18,6 +18,10 @@ from app.application.exceptions.groups import (
     InvalidGroupCasRetryAttemptsError,
     MessageNotFoundError,
 )
+from app.application.ports.persistence.models import (
+    GroupReceiptCommit,
+    GroupReceiptFanout,
+)
 from app.application.ports.persistence.repositories.group_commands import (
     GroupReceiptRepositoryProtocol,
 )
@@ -56,7 +60,7 @@ class AdvanceGroupReceiptHandler:
                     command.through_message_id,
                     at_revision=snapshot.revision,
                 )
-                watermark = await self._groups.get_receipt(
+                previous = await self._groups.get_receipt(
                     command.dialog_id,
                     command.actor_id,
                     at_revision=snapshot.revision,
@@ -65,7 +69,7 @@ class AdvanceGroupReceiptHandler:
                 continue
             if through is None:
                 raise MessageNotFoundError(command.through_message_id)
-            if watermark is None:
+            if previous is None:
                 watermark = ReceiptWatermark.create_empty(
                     dialog_id=command.dialog_id,
                     user_id=command.actor_id,
@@ -73,7 +77,7 @@ class AdvanceGroupReceiptHandler:
                     now=self._clock(),
                 )
             else:
-                watermark = watermark.model_copy(deep=True)
+                watermark = previous.model_copy(deep=True)
             if command.kind is ReceiptKind.READ:
                 changed = watermark.advance_read(
                     actor_id=command.actor_id,
@@ -88,9 +92,30 @@ class AdvanceGroupReceiptHandler:
                     through=through,
                     now=self._clock(),
                 )
-            # No-op также проходит CAS, чтобы устаревший состав не дал успех.
+            fanout = None
+            if changed:
+                checkpoint = None
+                if previous is not None:
+                    checkpoint = (
+                        previous.read_through
+                        if command.kind is ReceiptKind.READ
+                        else previous.delivered_through
+                    )
+                fanout = GroupReceiptFanout(
+                    after=checkpoint.position.value if checkpoint is not None else 0,
+                    through=through.position.value,
+                    eligible_authors=snapshot.dialog.members - {command.actor_id},
+                )
+            acceptance = GroupReceiptCommit(
+                dialog=snapshot.dialog,
+                revision=snapshot.revision,
+                last_position=snapshot.last_position,
+                reader_id=command.actor_id,
+                previous_version=previous.version if previous is not None else 0,
+                fanout=fanout,
+            )
             if await self._groups.try_commit(
-                snapshot, watermark if changed else None, command_id=command_id
+                acceptance, watermark if changed else None, command_id=command_id
             ):
                 return AdvanceGroupReceiptResult(
                     watermark=ReceiptWatermarkDTO.from_domain(watermark),

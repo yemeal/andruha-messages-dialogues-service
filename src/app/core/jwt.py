@@ -1,4 +1,8 @@
-"""Trusted Identity key-ring configuration; reload by rebuilding the verifier."""
+"""
+Настройки доверенных ключей Identity для JWT.
+
+Новые ключи загружаются при пересоздании верификатора.
+"""
 
 from pathlib import Path
 from typing import Annotated

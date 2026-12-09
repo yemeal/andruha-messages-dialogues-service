@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 from app.application.dto.dialogues import DialogSummary
 from app.application.dto.messages import MessageTombstoneDTO, message_snapshot
 from app.application.dto.receipts import ReceiptWatermarkDTO
-from app.application.dto.sync import SyncEntry
+from app.application.dto.sync import SendRejectionDTO, SyncEntry
 from app.application.exceptions.dependencies import StorageUnavailableError
 from app.application.ports.projections.dialogues import GroupDepartureEvent
 from app.domain.aggregates.direct_dialog import DirectDialog
@@ -110,8 +110,32 @@ class ReceiptNotice(BaseModel):
         )
 
 
+class SendRejectionNotice(BaseModel):
+    event_id: UUID
+    dialog_id: UUID
+    rejection: SendRejectionDTO
+    sequence: int = Field(default=0)
+
+    @property
+    def key(self) -> str:
+        return f"message.rejected.v1:{self.event_id}"
+
+    def entry(self) -> SyncEntry:
+        return SyncEntry(
+            sequence=self.sequence,
+            event_id=self.event_id,
+            type="message.rejected.v1",
+            dialog_id=self.dialog_id,
+            send_rejection=self.rejection,
+        )
+
+
 type UserProjectionChange = (
-    DialogChange | RemovalNotice | GroupChangeNotice | ReceiptNotice
+    DialogChange
+    | RemovalNotice
+    | GroupChangeNotice
+    | ReceiptNotice
+    | SendRejectionNotice
 )
 
 

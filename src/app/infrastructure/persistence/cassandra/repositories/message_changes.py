@@ -24,6 +24,7 @@ from app.infrastructure.persistence.cassandra.driver.records import storage_boun
 from app.infrastructure.persistence.cassandra.recovery.commands import (
     CommandWork,
     complete_command_projection,
+    repair_commands,
 )
 from app.infrastructure.persistence.cassandra.recovery.outbox import CassandraOutbox
 from app.infrastructure.persistence.cassandra.recovery.work import CassandraWork
@@ -241,7 +242,4 @@ class CassandraMessageChanges:
 
     @storage_boundary
     async def repair_pending(self, limit: int) -> int:
-        tasks = await self.work.pending(limit=limit)
-        for item in tasks:
-            await self._finish(CommandWork.model_validate_json(item.payload))
-        return len(tasks)
+        return await repair_commands(self.work, limit, self._finish)

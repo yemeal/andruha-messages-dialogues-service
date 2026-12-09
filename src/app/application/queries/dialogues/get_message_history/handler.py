@@ -36,16 +36,16 @@ def _delivery_statuses(
     own = next((item for item in receipts if item.user_id == actor_id), None)
     others = tuple(item for item in receipts if item.user_id != actor_id)
     furthest_read = max(
-        (item.read_through.position.value for item in others if item.read_through),
-        default=0,
+        others,
+        key=lambda item: item.read_through.position.value if item.read_through else 0,
+        default=None,
     )
     furthest_delivery = max(
-        (
-            item.delivered_through.position.value
-            for item in others
-            if item.delivered_through
+        others,
+        key=lambda item: (
+            item.delivered_through.position.value if item.delivered_through else 0
         ),
-        default=0,
+        default=None,
     )
     statuses = []
     for message in items:
@@ -59,12 +59,19 @@ def _delivery_statuses(
                     message, own, dialog=dialog, recipient_id=actor_id
                 )
             )
-        elif message.position.value <= furthest_read:
-            statuses.append(MessageDeliveryStatus.READ)
-        elif message.position.value <= furthest_delivery:
-            statuses.append(MessageDeliveryStatus.DELIVERED)
         else:
-            statuses.append(MessageDeliveryStatus.SENT)
+            status = MessageDeliveryStatus.SENT
+            for watermark in (furthest_read, furthest_delivery):
+                if watermark is not None:
+                    status = MessageDeliveryPolicy.status_for(
+                        message,
+                        watermark,
+                        dialog=dialog,
+                        recipient_id=watermark.user_id,
+                    )
+                    if status is MessageDeliveryStatus.READ:
+                        break
+            statuses.append(status)
     return tuple(statuses)
 
 

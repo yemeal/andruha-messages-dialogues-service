@@ -3,9 +3,12 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID, uuid5, uuid7
 
+from app.application.dto.groups import GroupDialogDTO
 from app.application.events.models import (
     AttachmentSnapshotDTO,
     EventEnvelope,
+    GroupLifecyclePayload,
+    GroupLifecycleType,
     GroupReceiptWatermarkAdvancedPayload,
     MessageChangePayload,
     MessageCreatedPayload,
@@ -178,6 +181,41 @@ class EventFactory:
             available_at=occurred_at,
         )
 
+    def create_group_lifecycle(
+        self,
+        *,
+        group: GroupDialogDTO,
+        target_user_id: UUID,
+        change_type: GroupLifecycleType,
+        source_event_id: UUID,
+        correlation_id: UUID,
+    ) -> OutboxMessage:
+        """Создаёт адресный сигнал синхронизации версии группы."""
+        occurred_at = group.updated_at or group.created_at
+        envelope = EventEnvelope(
+            event_id=uuid5(source_event_id, str(target_user_id)),
+            event_type="group.lifecycle.v1",
+            occurred_at=occurred_at,
+            producer=self._producer,
+            correlation_id=correlation_id,
+            payload=GroupLifecyclePayload(
+                target_user_id=target_user_id,
+                dialog_id=group.id,
+                group_version=group.version,
+                change_type=change_type,
+            ),
+        )
+        return OutboxMessage(
+            id=envelope.event_id,
+            kind=OutboxKind.EVENT,
+            topic=self._topic,
+            key=str(target_user_id),
+            type=envelope.event_type,
+            payload=envelope.model_dump(mode="json", by_alias=True),
+            created_at=occurred_at,
+            available_at=occurred_at,
+        )
+
     def create_receipt_watermark_advanced(
         self,
         *,
@@ -223,7 +261,11 @@ class EventFactory:
         )
 
     def create_group_receipt_watermark_advanced(
-        self, watermark: ReceiptWatermark, *, correlation_id: UUID
+        self,
+        watermark: ReceiptWatermark,
+        *,
+        correlation_id: UUID,
+        causation_id: UUID | None = None,
     ) -> OutboxMessage:
         delivered = watermark.delivered_through
         if delivered is None:
@@ -251,6 +293,7 @@ class EventFactory:
             occurred_at=occurred_at,
             producer=self._producer,
             correlation_id=correlation_id,
+            causation_id=causation_id,
             payload=payload,
         )
         return OutboxMessage(

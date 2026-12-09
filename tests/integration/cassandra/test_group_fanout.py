@@ -86,8 +86,6 @@ async def test_full_group_send_resumes_after_chunk_and_keeps_original_event_ids(
                 assert event.payload == written[event.id]
             remaining.remove(UUID(event.key))
             await restarted.messages.outbox.finalize_published(
-                message_id=event.id,
-                owner_token=token,
-                published_at=now,
+                message_id=event.id, owner_token=token, published_at=now
             )
     assert set(written) <= identities

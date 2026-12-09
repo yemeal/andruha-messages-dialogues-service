@@ -1,4 +1,6 @@
-"""Discover group projection work across restarts and fence each prepared mutation."""
+"""
+Находит незавершённые проекции групп после перезапуска и сверяет ревизии изменений.
+"""
 
 import asyncio
 from dataclasses import replace
@@ -10,6 +12,8 @@ from pydantic import BaseModel
 
 from app.application.commands.dialogues.projections import ensure_dialog_projections
 from app.application.dto.groups import GroupDialogDTO
+from app.application.events.factory import EventFactory
+from app.application.events.models import GroupLifecycleType
 from app.application.exceptions.dependencies import StorageUnavailableError
 from app.application.ports.persistence.models import (
     GroupCreationAcceptance,
@@ -23,8 +27,13 @@ from app.infrastructure.persistence.cassandra.driver.records import storage_boun
 from app.infrastructure.persistence.cassandra.limits import MAX_ATTEMPTS
 from app.infrastructure.persistence.cassandra.projections.journal import (
     GroupChangeNotice,
+    RemovalNotice,
 )
-from app.infrastructure.persistence.cassandra.recovery.work import CassandraWork
+from app.infrastructure.persistence.cassandra.recovery.outbox import CassandraOutbox
+from app.infrastructure.persistence.cassandra.recovery.work import (
+    CassandraWork,
+    WorkItem,
+)
 from app.infrastructure.persistence.cassandra.repositories.group_commands import (
     CREATION_INTENT,
     MEMBERSHIP_INTENT,
@@ -51,9 +60,13 @@ class PreparedChange(BaseModel):
 
 
 class RecoverableGroupCommands(CassandraGroupCommands):
-    def __init__(self, views: CassandraMessageViews) -> None:
+    def __init__(
+        self, views: CassandraMessageViews, *, outbox: CassandraOutbox | None = None
+    ) -> None:
         super().__init__(views.session)
         self.views = views
+        self.outbox = outbox
+        self.events = EventFactory()
         self.work = CassandraWork(views.session, kind="group-changes")
 
     @storage_boundary
@@ -77,16 +90,48 @@ class RecoverableGroupCommands(CassandraGroupCommands):
     async def complete_creation_projection(
         self, accepted: GroupCreationAcceptance
     ) -> None:
+        await self._project_creation(accepted)
         if accepted.recovery_key is not None:
             await self.work.remove(accepted.recovery_key)
 
-    async def _project_creation(self, dialog_id: UUID) -> None:
-        current = await self.get_by_id(dialog_id)
-        if current is None:
-            raise StorageUnavailableError("Accepted group missing")
-        group = current.dialog
-        members = (group.owner_id, *sorted(group.members - {group.owner_id}))
-        await ensure_dialog_projections(self.views, group, members)
+    async def _project_creation(self, accepted: GroupCreationAcceptance) -> None:
+        result = accepted.result
+        members = (result.owner_id, *sorted(set(result.members) - {result.owner_id}))
+
+        async def publish(chunk: tuple[UUID, ...]) -> None:
+            current = await self.get_by_id(result.id)
+            if current is None:
+                raise StorageUnavailableError("Accepted group missing")
+            group = current.dialog
+            recipients = tuple(user_id for user_id in chunk if user_id in group)
+            await ensure_dialog_projections(self.views, group, recipients)
+            await self._publish_lifecycle(
+                result, recipients, "group.created", result.id, result.id
+            )
+
+        await self.publish_creation_in_batches(result.id, members, publish)
+
+    async def _publish_lifecycle(
+        self,
+        result: GroupDialogDTO,
+        recipients: tuple[UUID, ...],
+        change: GroupLifecycleType,
+        source_event_id: UUID,
+        command_id: UUID,
+    ) -> None:
+        if self.outbox is not None:
+            await self.outbox.save_messages(
+                tuple(
+                    self.events.create_group_lifecycle(
+                        group=result,
+                        target_user_id=user_id,
+                        change_type=change,
+                        source_event_id=source_event_id,
+                        correlation_id=command_id,
+                    )
+                    for user_id in recipients
+                )
+            )
 
     @storage_boundary
     async def _commit_change(
@@ -171,6 +216,21 @@ class RecoverableGroupCommands(CassandraGroupCommands):
                 await self.views.ensure_removal_notice(
                     intent.user_id, current.id, task.command_id, departure
                 )
+                removal = RemovalNotice(
+                    dialog_id=current.id,
+                    command_id=task.command_id,
+                    sequence=0,
+                    event_type=departure,
+                )
+                await self._publish_lifecycle(
+                    result,
+                    (intent.user_id,),
+                    "group.member_left"
+                    if departure is GroupDepartureEvent.LEFT
+                    else "group.member_removed",
+                    removal.entry().event_id,
+                    task.command_id,
+                )
                 observers.discard(intent.user_id)
             event = "group.members_changed"
         else:
@@ -187,12 +247,12 @@ class RecoverableGroupCommands(CassandraGroupCommands):
         )
 
         async def publish(chunk: tuple[UUID, ...]) -> None:
+            recipients = tuple(uid for uid in chunk if uid in current)
             await asyncio.gather(
-                *(
-                    self.views.journal.append(uid, notice)
-                    for uid in chunk
-                    if uid in current
-                )
+                *(self.views.journal.append(uid, notice) for uid in recipients)
+            )
+            await self._publish_lifecycle(
+                result, recipients, event, notice.entry().event_id, task.command_id
             )
 
         await self.publish_in_batches(
@@ -205,23 +265,23 @@ class RecoverableGroupCommands(CassandraGroupCommands):
 
     @storage_boundary
     async def repair_pending(self, limit: int) -> int:
-        tasks = await self.work.pending(limit=limit)
-        for item in tasks:
-            task = PreparedChange.model_validate_json(item.payload)
-            dialog_id = task.candidate.id
-            if task.kind == "create":
-                await super().create_or_get_group(
-                    task.candidate,
-                    command_id=task.command_id,
-                    intent=CREATION_INTENT.validate_json(task.intent),
-                )
-                await self._project_creation(dialog_id)
-                await self.work.remove(item.row_key.removeprefix("task:"))
-                continue
-            current = await self.get_by_id(dialog_id)
-            if current is not None and current.revision == task.revision:
-                await super()._commit_change(
-                    current, task.candidate, task.command_id, task.kind, task.intent
-                )
-            await self._finish(task, item.row_key.removeprefix("task:"))
-        return len(tasks)
+        return await self.work.repair(limit, self._repair_task)
+
+    async def _repair_task(self, item: WorkItem) -> None:
+        task = PreparedChange.model_validate_json(item.payload)
+        dialog_id = task.candidate.id
+        key = item.row_key.removeprefix("task:")
+        if task.kind == "create":
+            accepted = await super().create_or_get_group(
+                task.candidate,
+                command_id=task.command_id,
+                intent=CREATION_INTENT.validate_json(task.intent),
+            )
+            await self.complete_creation_projection(replace(accepted, recovery_key=key))
+            return
+        current = await self.get_by_id(dialog_id)
+        if current is not None and current.revision == task.revision:
+            await super()._commit_change(
+                current, task.candidate, task.command_id, task.kind, task.intent
+            )
+        await self._finish(task, key)

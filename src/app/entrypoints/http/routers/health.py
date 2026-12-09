@@ -1,4 +1,4 @@
-"""Process liveness and application-readiness routes."""
+"""Маршруты проверки доступности процесса и готовности приложения."""
 
 from fastapi import APIRouter, Request, Response, status
 

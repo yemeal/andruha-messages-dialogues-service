@@ -1,4 +1,4 @@
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from uuid import UUID
 
@@ -35,12 +35,15 @@ class AdvanceDirectReceiptHandler:
         direct_receipts: DirectReceiptRepositoryProtocol,
         clock: Callable[[], datetime],
         ids: Callable[[], UUID],
+        *,
+        complete_projection: Callable[[UUID, UUID, int], Awaitable[None]] | None = None,
     ) -> None:
         self._direct_dialogs = direct_dialogs
         self._direct_messages = direct_messages
         self._direct_receipts = direct_receipts
         self._clock = clock
         self._ids = ids
+        self._complete_projection = complete_projection
 
     async def __call__(
         self, command: AdvanceDirectReceiptCommand
@@ -86,6 +89,10 @@ class AdvanceDirectReceiptHandler:
                 now=self._clock(),
             )
 
+        if expected_version and self._complete_projection is not None:
+            await self._complete_projection(
+                command.dialog_id, command.actor_id, expected_version
+            )
         if not changed:
             return AdvanceDirectReceiptResult(
                 watermark=ReceiptWatermarkDTO.from_domain(watermark),

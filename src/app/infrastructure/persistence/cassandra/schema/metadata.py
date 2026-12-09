@@ -1,4 +1,6 @@
-"""Asynchronous schema agreement and bounded, fresh system-schema inspection."""
+"""
+Асинхронно проверяет согласованность схемы и читает системные метаданные с лимитом.
+"""
 
 import asyncio
 import json
@@ -23,7 +25,9 @@ INTERNAL_TABLES = frozenset(
 
 
 class SchemaAgreementError(RuntimeError):
-    """Schema convergence was not confirmed before the next DDL statement."""
+    """
+    Узлы Cassandra не подтвердили согласованность схемы перед следующей DDL-командой.
+    """
 
 
 class _SchemaVersion(BaseModel):

@@ -37,9 +37,7 @@ class GroupTitle(DomainModel):
 
     @classmethod
     def from_str(cls, value: str) -> Self:
-        """
-        Фабрика создания названия группы из строки.
-        """
+        """Нормализует и проверяет название группы."""
         return cls(value=value)
 
     def __str__(self) -> str:

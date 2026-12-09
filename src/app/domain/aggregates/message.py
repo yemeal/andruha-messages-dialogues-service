@@ -28,7 +28,10 @@ class MessageDeletion(DomainModel):
 
 
 class Message(VersionedMutableEntity):
-    """Сообщение с редактируемым текстом и неизменной идентичностью отправки."""
+    """
+    Сообщение с неизменным ключом отправки, редактируемым текстом и отметкой об
+    удалении.
+    """
 
     dialog_id: Annotated[
         UUID, Field(description="Диалог, которому принадлежит сообщение.")
@@ -88,7 +91,10 @@ class Message(VersionedMutableEntity):
         message_id: UUID | None = None,
         now: datetime | None = None,
     ) -> Self:
-        """Создаёт кандидата, не подтверждая права автора или durable сохранение."""
+        """
+        Создаёт сообщение-кандидат. За проверку прав автора и сохранение отвечает
+        прикладной сценарий.
+        """
         return cls(
             id=message_id if message_id is not None else uuid7(),
             dialog_id=dialog_id,
@@ -115,7 +121,7 @@ class Message(VersionedMutableEntity):
         text: str | MessageText | None,
         now: datetime,
     ) -> bool:
-        """Меняет только текст; совпадающий после нормализации текст — no-op."""
+        """Меняет текст. При совпадении нормализованного текста возвращает `False`."""
         self.require_author(actor_id)
         if self.content is None:
             raise MessageDeletedError()
@@ -181,7 +187,7 @@ class Message(VersionedMutableEntity):
 
     @property
     def is_edited(self) -> bool:
-        """Текст менялся хотя бы один раз; повтор того же текста не считается."""
+        """Проверяет наличие хотя бы одной правки текста."""
         return self.edited_at is not None
 
     @property

@@ -1,4 +1,4 @@
-"""Unique immutable dialogue creation and recoverable canonical-by-ID records."""
+"""Уникальное создание личных и сохранённых диалогов с восстановлением записей по ID."""
 
 from collections.abc import Callable
 from contextlib import suppress

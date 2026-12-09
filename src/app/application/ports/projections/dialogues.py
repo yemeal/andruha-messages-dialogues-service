@@ -20,7 +20,7 @@ class GroupRemovalNotifications(Protocol):
         command_id: UUID,
         event: GroupDepartureEvent,
     ) -> None:
-        """Confirm the removed user's control event for this accepted command."""
+        """Подтверждает событие выхода или исключения для выбывшего участника."""
         ...
 
 
@@ -28,10 +28,11 @@ class DialogProjectionsProtocol(Protocol):
     async def ensure_for_user(
         self, user_id: UUID, dialog: DirectDialog | SavedDialog | GroupDialog
     ) -> None:
-        """Подтверждает карточку и список канонического диалога для user_id.
+        """
+        Подтверждает карточку и запись диалога в списке пользователя.
 
-        Повтор безопасен после частичной записи и использует ID/created_at
-        победителя. Начальные activity/preview/unread не заменяют более новые
-        значения. Ожидаемый отказ выражается ProjectionUnavailableError.
+        Повтор использует ID и время создания канонического диалога и сохраняет более
+        свежие активность, предпросмотр и счётчик непрочитанных. При отказе выдаёт
+        `ProjectionUnavailableError`.
         """
         ...

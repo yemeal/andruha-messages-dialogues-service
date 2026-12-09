@@ -1,1 +1,1 @@
-"""Delete a message for everyone in its dialogue."""
+"""Удаление сообщения у всех участников диалога."""

@@ -21,9 +21,7 @@ from app.domain.value_objects.object_id import ObjectId
 
 
 class GroupDialog(VersionedMutableEntity):
-    """
-    Изменяемый агрегат группового диалога с поддержкой OCC-версионирования.
-    """
+    """Групповой диалог с версией для оптимистического контроля изменений."""
 
     title: Annotated[
         GroupTitle,
@@ -93,11 +91,7 @@ class GroupDialog(VersionedMutableEntity):
         avatar_object_id: ObjectId | UUID | None = None,
         now: datetime | None = None,
     ) -> Self:
-        """
-        Фабрика создания нового группового диалога.
-
-        Создатель (owner_id) автоматически добавляется в список участников группы.
-        """
+        """Создаёт группу и включает владельца в состав участников."""
         instant = ensure_utc(now)
         t = title if isinstance(title, GroupTitle) else GroupTitle.from_str(title)
         members: set[UUID] = {owner_id}
@@ -150,9 +144,7 @@ class GroupDialog(VersionedMutableEntity):
         return len(self.members)
 
     def add_member(self, user_id: UUID, now: datetime, *, actor_id: UUID) -> bool:
-        """
-        Добавляет участника по действию текущего участника группы.
-        """
+        """Добавляет пользователя по запросу текущего участника группы."""
         if actor_id not in self.members:
             raise NotGroupMemberError()
         if user_id in self.members:
@@ -161,9 +153,7 @@ class GroupDialog(VersionedMutableEntity):
         return self._apply_changes(now=now, members=self.members | {user_id})
 
     def remove_member(self, user_id: UUID, now: datetime, *, actor_id: UUID) -> bool:
-        """
-        Удаляет участника по действию другого участника. Владельца удалить нельзя.
-        """
+        """По запросу участника исключает члена группы, кроме владельца."""
         if actor_id not in self.members:
             raise NotGroupMemberError()
         if user_id == self.owner_id:
@@ -176,9 +166,7 @@ class GroupDialog(VersionedMutableEntity):
     def rename(
         self, new_title: GroupTitle | str, now: datetime, *, actor_id: UUID
     ) -> bool:
-        """
-        Переименовывает группу по действию участника; совпадающее название — no-op.
-        """
+        """Меняет название по запросу участника. При совпадении возвращает `False`."""
         if actor_id not in self.members:
             raise NotGroupMemberError()
         t = GroupTitle.from_str(new_title) if isinstance(new_title, str) else new_title
@@ -200,12 +188,15 @@ class GroupDialog(VersionedMutableEntity):
     def change_avatar(
         self, object_id: ObjectId | UUID, now: datetime, *, actor_id: UUID
     ) -> bool:
-        """Меняет ссылку; готовность изображения и права на него проверяет application."""
+        """
+        Меняет ссылку на аватар по запросу участника. Готовность объекта и право на него
+        проверяет прикладной слой.
+        """
         self.require_can_read(actor_id)
         reference = ObjectId.model_validate(object_id)
         return self._apply_changes(now=now, avatar_object_id=reference)
 
     def remove_avatar(self, now: datetime, *, actor_id: UUID) -> bool:
-        """Снимает ссылку с группы, не удаляя внешний объект."""
+        """Отвязывает внешний объект аватара от группы."""
         self.require_can_read(actor_id)
         return self._apply_changes(now=now, avatar_object_id=None)

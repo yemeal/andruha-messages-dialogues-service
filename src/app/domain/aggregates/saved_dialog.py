@@ -10,9 +10,7 @@ from app.domain.exceptions.dialogues import NotDialogParticipantError
 
 
 class SavedDialog(Entity):
-    """
-    Неизменяемый диалог пользователя с самим собой («Избранное» / Saved Messages).
-    """
+    """Неизменяемый диалог пользователя с собой («Избранное»)."""
 
     user_id: Annotated[
         UUID,
@@ -29,9 +27,7 @@ class SavedDialog(Entity):
         dialog_id: UUID | None = None,
         now: datetime | None = None,
     ) -> Self:
-        """
-        Фабричный метод создания личного пространства сохранённых сообщений.
-        """
+        """Создаёт диалог «Избранное» для пользователя."""
         return cls(
             id=dialog_id if dialog_id is not None else uuid7(),
             user_id=user_id,
@@ -39,14 +35,14 @@ class SavedDialog(Entity):
         )
 
     def __contains__(self, user_id: UUID) -> bool:
-        """
-        Проверяет, принадлежит ли данный идентификатор пользователю-владельцу диалога.
-        """
+        """Проверяет, является ли пользователь владельцем диалога."""
         return user_id == self.user_id
 
     def peer_of(self, user_id: UUID) -> UUID:
         """
-        Возвращает собеседника диалога (для Saved Messages собеседником является сам пользователь).
+        Возвращает владельца как его собственного собеседника.
+
+        Для другого пользователя выдаёт `NotDialogParticipantError`.
         """
         if user_id != self.user_id:
             raise NotDialogParticipantError()

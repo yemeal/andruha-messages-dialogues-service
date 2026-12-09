@@ -30,7 +30,7 @@ class DirectDialog(Entity):
         now: datetime | None = None,
     ) -> Self:
         """
-        Создаёт кандидата; уникальность пары обеспечивает репозиторий.
+        Создаёт кандидата на сохранение. Уникальность пары обеспечивает репозиторий.
         """
         return cls(
             id=dialog_id if dialog_id is not None else uuid7(),
@@ -53,14 +53,12 @@ class DirectDialog(Entity):
 
     @property
     def as_set(self) -> frozenset[UUID]:
-        """
-        Возвращает участников диалога в виде неизменяемого множества (frozenset).
-        """
+        """Возвращает участников диалога неизменяемым множеством."""
         return self.participants.as_set
 
     def peer_of(self, user_id: UUID) -> UUID:
         """
-        Возвращает собеседника диалога либо поднимает `NotDialogParticipantError`.
+        Возвращает собеседника. Для постороннего выдаёт `NotDialogParticipantError`.
         """
         return self.participants.peer_of(user_id)
 

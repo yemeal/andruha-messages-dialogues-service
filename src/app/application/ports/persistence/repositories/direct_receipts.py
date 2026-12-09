@@ -5,22 +5,24 @@ from app.domain.aggregates.receipt_watermark import ReceiptWatermark
 
 
 class DirectReceiptRepositoryProtocol(Protocol):
-    """Долговременное хранение receipts/watermarks для 1:1 личных диалогов.
+    """
+    Хранилище границ доставки и прочтения в личном диалоге.
 
-    Обеспечивает монотонность версий watermark и защиту от гонок через OCC (expected_version).
+    Версия границы растёт при каждом изменении и проверяется при записи.
     """
 
     async def get_watermark(
         self, dialog_id: UUID, user_id: UUID
     ) -> ReceiptWatermark | None:
-        """Получить текущую границу доставки/прочтения участника в личном диалоге."""
+        """Читает границы доставки и прочтения участника личного диалога."""
         ...
 
     async def save_watermark(
         self, watermark: ReceiptWatermark, *, expected_version: int
     ) -> bool:
-        """Атомарно сохранить обновлённую границу с проверкой expected_version (OCC).
+        """
+        Атомарно сохраняет границы при совпадении `expected_version`.
 
-        Возвращает True в случае успеха, False при конфликте версий.
+        Возвращает `True` при успехе и `False` при конфликте версий.
         """
         ...

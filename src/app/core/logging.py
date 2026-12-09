@@ -1,4 +1,4 @@
-"""Structured logging bootstrap for the service process."""
+"""Настройка структурированного журналирования в процессе сервиса."""
 
 import logging
 import logging.config

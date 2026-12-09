@@ -1,4 +1,4 @@
-"""Durable event envelopes and lease-fenced publisher claims."""
+"""Хранит конверты событий и закрепляет их публикацию за обработчиком на срок аренды."""
 
 from collections.abc import Callable
 from contextlib import suppress
@@ -39,6 +39,12 @@ def _require_identity(current: OutboxMessage, message: OutboxMessage) -> None:
         raise StorageUnavailableError("Event identity conflicts")
 
 
+def _work_key(message: OutboxMessage) -> str:
+    if message.redrive_count == 0:
+        return str(message.id)
+    return f"{message.id}:redrive:{message.redrive_count}"
+
+
 class CassandraOutbox:
     def __init__(
         self,
@@ -67,6 +73,12 @@ class CassandraOutbox:
             return None
         record = VersionedRow.model_validate(row, from_attributes=True)
         return record.revision, OutboxMessage.model_validate_json(record.payload)
+
+    @storage_boundary
+    async def get(self, event_id: UUID) -> OutboxMessage | None:
+        """Читает сохранённое событие и текущее состояние публикации."""
+        record = await self._get(event_id)
+        return record[1] if record is not None else None
 
     async def _ensure(self, message: OutboxMessage) -> tuple[int, OutboxMessage]:
         page = await self.session.execute(
@@ -107,12 +119,37 @@ class CassandraOutbox:
         for message in messages:
             record = await self._get(message.id)
             if record is not None:
-                _require_identity(record[1], message)
-                if record[1].status in (OutboxStatus.SUCCESS, OutboxStatus.QUARANTINED):
+                _, current = record
+                _require_identity(current, message)
+                if current.redrive_count > 0 or current.status in (
+                    OutboxStatus.SUCCESS,
+                    OutboxStatus.QUARANTINED,
+                ):
                     continue
-            await self.work.enqueue(str(message.id), message.model_dump_json())
+            await self.work.enqueue(_work_key(message), message.model_dump_json())
             if record is None:
                 await self._ensure(message)
+
+    @storage_boundary
+    async def request_redrive(self, event_id: UUID) -> bool:
+        """Ставит событие из карантина в очередь с прежним конвертом и новым циклом попыток."""
+        record = await self._get(event_id)
+        if record is None or record[1].status is not OutboxStatus.QUARANTINED:
+            return False
+        _, current = record
+        request = OutboxMessage.model_validate(
+            current.model_dump()
+            | {
+                "status": OutboxStatus.PENDING,
+                "terminal_at": None,
+                "available_at": current.terminal_at or current.available_at,
+                "attempts": 0,
+                "last_error_class": None,
+                "redrive_count": current.redrive_count + 1,
+            }
+        )
+        await self.work.enqueue(_work_key(request), request.model_dump_json())
+        return True
 
     @storage_boundary
     async def claim_batch(
@@ -131,34 +168,91 @@ class CassandraOutbox:
         ):
             original = OutboxMessage.model_validate_json(task.payload)
             record = await self._get(original.id)
+            if record is None and original.redrive_count > 0:
+                raise StorageUnavailableError("Outbox redrive target is missing")
             revision, current = record or await self._ensure(original)
             _require_identity(current, original)
+            if original.redrive_count < current.redrive_count:
+                await self.work.remove(_work_key(original), task.payload)
+                continue
+            if original.redrive_count > current.redrive_count:
+                if (
+                    current.status is not OutboxStatus.QUARANTINED
+                    or original.redrive_count != current.redrive_count + 1
+                ):
+                    raise StorageUnavailableError(
+                        "Outbox redrive state is inconsistent"
+                    )
+                # Claim проверяет ревизию карантина и одновременно начинает новый цикл.
+                current = original
             if current.status in (OutboxStatus.SUCCESS, OutboxStatus.QUARANTINED):
-                await self.work.remove(str(current.id), task.payload)
+                await self.work.remove(_work_key(original), task.payload)
                 continue
-            if current.available_at > claimed_at:
-                continue
-            if (
-                current.status == OutboxStatus.CLAIMED
-                and current.claim_expires_at is not None
-                and current.claim_expires_at > claimed_at
-            ):
-                continue
-            candidate = OutboxMessage.model_validate(
-                current.model_dump()
-                | {
-                    "status": OutboxStatus.CLAIMED,
-                    "claim_token": owner_token,
-                    "claim_expires_at": claim_expires_at,
-                    "attempts": current.attempts + 1,
-                    "updated_at": claimed_at,
-                }
+            candidate = await self._claim(
+                revision,
+                current,
+                owner_token=owner_token,
+                claimed_at=claimed_at,
+                claim_expires_at=claim_expires_at,
             )
-            if await self._cas(revision, candidate):
+            if candidate is not None:
                 claimed.append(candidate)
             if len(claimed) >= limit:
                 break
         return claimed
+
+    @storage_boundary
+    async def claim_message(
+        self,
+        message_id: UUID,
+        *,
+        owner_token: UUID,
+        claimed_at: datetime,
+        claim_expires_at: datetime,
+    ) -> OutboxMessage | None:
+        if claim_expires_at <= claimed_at:
+            raise ValueError("Invalid outbox claim")
+        record = await self._get(message_id)
+        if record is None:
+            return None
+        return await self._claim(
+            *record,
+            owner_token=owner_token,
+            claimed_at=claimed_at,
+            claim_expires_at=claim_expires_at,
+        )
+
+    async def _claim(
+        self,
+        revision: int,
+        current: OutboxMessage,
+        *,
+        owner_token: UUID,
+        claimed_at: datetime,
+        claim_expires_at: datetime,
+    ) -> OutboxMessage | None:
+        if (
+            current.status in (OutboxStatus.SUCCESS, OutboxStatus.QUARANTINED)
+            or current.available_at > claimed_at
+            or (
+                current.claim_expires_at is not None
+                and current.claim_expires_at > claimed_at
+            )
+        ):
+            return None
+        candidate = OutboxMessage.model_validate(
+            current.model_dump()
+            | {
+                "status": OutboxStatus.CLAIMED,
+                "claim_token": owner_token,
+                "claim_expires_at": claim_expires_at,
+                "attempts": current.attempts + 1,
+                "updated_at": claimed_at,
+            }
+        )
+        if await self._cas(revision, candidate):
+            return candidate
+        return None
 
     async def _transition(
         self,
@@ -198,7 +292,7 @@ class CassandraOutbox:
         if applied and terminal:
             # Terminal status is durable; a later claim scan retries failed hint cleanup.
             with suppress(*DRIVER_ERRORS, StorageUnavailableError):
-                await self.work.remove(str(event_id))
+                await self.work.remove(_work_key(current))
         return applied
 
     @storage_boundary

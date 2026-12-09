@@ -1,4 +1,4 @@
-"""Read accepted message state from the bounded canonical journal."""
+"""Читает состояние принятых сообщений из ограниченного журнала команд."""
 
 from uuid import UUID
 

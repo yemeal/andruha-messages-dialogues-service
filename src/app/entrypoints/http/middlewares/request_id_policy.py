@@ -1,4 +1,4 @@
-"""Policy for resolving a safe request correlation ID."""
+"""Правила проверки и генерации идентификаторов HTTP-запросов."""
 
 import re
 import uuid
@@ -18,7 +18,7 @@ def _generate_request_id() -> str:
 
 class RequestIdResolver(Protocol):
     def resolve(self, candidate: str | None) -> str:
-        """Return a safe propagated ID or generate a new one."""
+        """Принимает допустимый ID запроса или генерирует новый."""
         ...
 
 
