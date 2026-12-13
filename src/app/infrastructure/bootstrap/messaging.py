@@ -31,11 +31,17 @@ from app.application.commands.groups.add_member.handler import AddGroupMemberHan
 from app.application.commands.groups.advance_receipt.handler import (
     AdvanceGroupReceiptHandler,
 )
+from app.application.commands.groups.change_avatar.handler import (
+    ChangeGroupAvatarHandler,
+)
 from app.application.commands.groups.create_group.handler import (
     CreateGroupDialogHandler,
 )
 from app.application.commands.groups.edit_message.handler import EditMessageTextHandler
 from app.application.commands.groups.leave_group.handler import LeaveGroupHandler
+from app.application.commands.groups.remove_avatar.handler import (
+    RemoveGroupAvatarHandler,
+)
 from app.application.commands.groups.remove_member.handler import (
     RemoveGroupMemberHandler,
 )
@@ -57,6 +63,16 @@ from app.application.events.origin import CommandOrigin
 from app.application.exceptions.dependencies import StorageUnavailableError
 from app.application.ports.identity.member_profiles import MemberProfilesProtocol
 from app.application.ports.identity.registered_users import RegisteredUsersProtocol
+from app.application.ports.objects.attachments import (
+    AttachmentsUnavailableError,
+    AttachmentVerifierProtocol,
+    MediaDownload,
+    MediaPurpose,
+)
+from app.application.ports.queries.link_previews import LinkPreviews
+from app.application.queries.dialogues.get_attachment_download.handler import (
+    GetAttachmentDownloadHandler,
+)
 from app.application.queries.dialogues.get_dialog_by_id.handler import (
     GetDialogByIdHandler,
 )
@@ -65,6 +81,9 @@ from app.application.queries.dialogues.get_dialog_kind.handler import (
 )
 from app.application.queries.dialogues.get_dialog_list.handler import (
     GetDialogListHandler,
+)
+from app.application.queries.dialogues.get_link_preview.handler import (
+    GetLinkPreviewHandler,
 )
 from app.application.queries.dialogues.get_message_by_id.handler import (
     GetMessageByIdHandler,
@@ -75,8 +94,14 @@ from app.application.queries.dialogues.get_message_history.handler import (
 from app.application.queries.dialogues.get_message_readers.handler import (
     GetMessageReadersHandler,
 )
+from app.application.queries.dialogues.get_shared_content.handler import (
+    GetSharedContentHandler,
+)
 from app.application.queries.dialogues.get_sync_events.handler import (
     GetSyncEventsHandler,
+)
+from app.application.queries.groups.get_avatar_download.handler import (
+    GetAvatarDownloadHandler,
 )
 from app.application.queries.groups.get_group_by_id.handler import GetGroupByIdHandler
 from app.core.jwt import JWTSettings
@@ -85,6 +110,11 @@ from app.domain.clock import utc_now
 from app.domain.value_objects.object_id import ObjectId
 from app.infrastructure.identity.member_profiles import HTTPMemberProfiles
 from app.infrastructure.identity.registered_users import HTTPRegisteredUsers
+from app.infrastructure.link_previews import preview_connection
+from app.infrastructure.object_storage import (
+    HTTPObjectStorage,
+    object_storage_connection,
+)
 from app.infrastructure.persistence.cassandra.driver.async_session import (
     AsyncCassandraSession,
 )
@@ -114,6 +144,9 @@ REQUIRED_TABLES = frozenset(
         "message_sends",
         "work_rows",
         "message_history",
+        "shared_positions",
+        "shared_buckets",
+        "shared_coverage",
         "message_lookup",
         "user_projection_state",
         "user_projection_results",
@@ -126,10 +159,6 @@ REQUIRED_TABLES = frozenset(
 )
 
 
-class AttachmentsUnavailableError(Exception):
-    pass
-
-
 class AttachmentsDisabledError(AttachmentsUnavailableError):
     """В текущем режиме Messages принимает только текст."""
 
@@ -138,6 +167,11 @@ class TextOnlyAttachments:
     async def require_ready(
         self, sender_id: UUID, attachments: tuple[ObjectId, ...]
     ) -> None:
+        raise AttachmentsDisabledError()
+
+    async def create_download(
+        self, object_id: UUID, purpose: MediaPurpose
+    ) -> MediaDownload:
         raise AttachmentsDisabledError()
 
 
@@ -155,6 +189,7 @@ class MessageWrites:
         origin: CommandOrigin | None = None,
         receipt_writes_enabled: bool = True,
         group_lifecycle_events_enabled: bool = False,
+        attachments: AttachmentVerifierProtocol | None = None,
     ) -> None:
         self.session = (
             session
@@ -169,7 +204,9 @@ class MessageWrites:
             group_lifecycle_events_enabled=group_lifecycle_events_enabled,
         )
         self.views = self.messages.views
-        self.attachments = TextOnlyAttachments()
+        self.attachments: AttachmentVerifierProtocol = (
+            attachments or TextOnlyAttachments()
+        )
         self.groups = self.views.groups
         self.send_direct = SendDirectMessageHandler(
             self.direct, self.messages, self.attachments, utc_now, uuid7
@@ -233,11 +270,14 @@ class MessagingRuntime(MessageWrites):
         message_delete_enabled: bool = True,
         receipt_writes_enabled: bool = True,
         group_lifecycle_events_enabled: bool = False,
+        object_storage: HTTPObjectStorage | None = None,
+        previews: LinkPreviews | None = None,
     ) -> None:
         super().__init__(
             session,
             receipt_writes_enabled=receipt_writes_enabled,
             group_lifecycle_events_enabled=group_lifecycle_events_enabled,
+            attachments=object_storage,
         )
         self._receipt_writes_enabled = receipt_writes_enabled
         self.verifier = verifier
@@ -253,6 +293,15 @@ class MessagingRuntime(MessageWrites):
             self.messages.changes, utc_now, enabled=message_delete_enabled
         )
         self.rename_group = RenameGroupDialogHandler(self.groups, utc_now)
+        avatars = (
+            object_storage.avatars()
+            if object_storage is not None
+            else TextOnlyAttachments()
+        )
+        self.change_group_avatar = ChangeGroupAvatarHandler(
+            self.groups, avatars, utc_now
+        )
+        self.remove_group_avatar = RemoveGroupAvatarHandler(self.groups, utc_now)
         self.transfer_ownership = TransferGroupOwnershipHandler(self.groups, utc_now)
         self.leave_group = LeaveGroupHandler(
             self.groups, utc_now, notifications=self.views
@@ -267,7 +316,7 @@ class MessagingRuntime(MessageWrites):
             self.groups,
             self.views,
             identity,
-            self.attachments,
+            avatars,
             utc_now,
             complete_projection=self.groups.complete_creation_projection,
         )
@@ -278,6 +327,16 @@ class MessagingRuntime(MessageWrites):
         self.get_message_by_id = GetMessageByIdHandler(
             self.get_dialog_kind, self.messages
         )
+        self.get_link_preview = GetLinkPreviewHandler(self.get_message_by_id, previews)
+        media_downloads = (
+            object_storage if object_storage is not None else TextOnlyAttachments()
+        )
+        self.get_attachment_download = GetAttachmentDownloadHandler(
+            self.get_message_by_id, media_downloads
+        )
+        self.get_avatar_download = GetAvatarDownloadHandler(
+            self.get_group_by_id, media_downloads
+        )
         receipt_reads = CassandraReceiptWatermarks(self.session)
         self.get_message_readers = GetMessageReadersHandler(
             self.get_dialog_kind, self.messages, receipt_reads
@@ -286,6 +345,9 @@ class MessagingRuntime(MessageWrites):
             self.get_dialog_kind, self.messages, receipt_reads
         )
         self.get_dialog_list = GetDialogListHandler(self.views)
+        self.get_shared_content = GetSharedContentHandler(
+            self.get_dialog_kind, self.views.shared
+        )
         self.get_sync_events = GetSyncEventsHandler(self.views)
 
     async def ready(self) -> bool:
@@ -333,6 +395,8 @@ async def messaging_runtime(
         httpx2.AsyncClient(
             base_url=settings.profile_url, timeout=2, trust_env=False
         ) as profile_client,
+        object_storage_connection(settings) as object_storage,
+        preview_connection(settings) as previews,
     ):
         runtime = MessagingRuntime(
             session,
@@ -343,6 +407,8 @@ async def messaging_runtime(
             message_delete_enabled=settings.message_delete_enabled,
             receipt_writes_enabled=settings.receipt_writes_enabled,
             group_lifecycle_events_enabled=settings.group_lifecycle_events_enabled,
+            object_storage=object_storage,
+            previews=previews,
         )
         await runtime.validate_schema()
         task = asyncio.create_task(

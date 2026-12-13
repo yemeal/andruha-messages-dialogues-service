@@ -29,6 +29,7 @@ class Continuation(BaseModel):
     actor_id: UUID
     scope: str
     after: int = Field(ge=0)
+    ordinal: int = Field(default=0, ge=0, exclude_if=lambda value: value == 0)
     through: int | None = Field(default=None, ge=0)
     expires_at: int
 
@@ -50,13 +51,20 @@ class CursorCodec:
         self.lifetime = lifetime_seconds
 
     def encode(
-        self, actor_id: UUID, scope: str, *, after: int, through: int | None
+        self,
+        actor_id: UUID,
+        scope: str,
+        *,
+        after: int,
+        through: int | None,
+        ordinal: int = 0,
     ) -> str:
         data = (
             Continuation(
                 actor_id=actor_id,
                 scope=scope,
                 after=after,
+                ordinal=ordinal,
                 through=through,
                 expires_at=int(self.clock()) + self.lifetime,
             )

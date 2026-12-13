@@ -25,11 +25,17 @@ from app.application.commands.dialogues.create_saved.command import (
 )
 from app.application.commands.groups.add_member.command import AddGroupMemberCommand
 from app.application.commands.groups.advance_receipt.command import ReceiptKind
+from app.application.commands.groups.change_avatar.command import (
+    ChangeGroupAvatarCommand,
+)
 from app.application.commands.groups.create_group.command import (
     CreateGroupDialogCommand,
 )
 from app.application.commands.groups.edit_message.command import EditMessageTextCommand
 from app.application.commands.groups.leave_group.command import LeaveGroupCommand
+from app.application.commands.groups.remove_avatar.command import (
+    RemoveGroupAvatarCommand,
+)
 from app.application.commands.groups.remove_member.command import (
     RemoveGroupMemberCommand,
 )
@@ -46,6 +52,7 @@ from app.application.commands.messaging.delete_message.command import (
 from app.application.commands.messaging.send_message_facade import (
     SendMessageFacadeCommand,
 )
+from app.application.dto.attachments import AttachmentSnapshotDTO
 from app.application.dto.dialogues import DialogSummary
 from app.application.dto.groups import GroupDialogDTO
 from app.application.dto.messages import (
@@ -56,8 +63,16 @@ from app.application.dto.messages import (
 from app.application.dto.receipts import ReceiptCheckpointDTO, ReceiptWatermarkDTO
 from app.application.dto.sync import SyncEntry
 from app.application.exceptions.dependencies import StorageUnavailableError
+from app.application.ports.queries.link_previews import (
+    LinkPreview,
+    PreviewUnavailableError,
+)
+from app.application.queries.dialogues.get_attachment_download.query import (
+    GetAttachmentDownloadQuery,
+)
 from app.application.queries.dialogues.get_dialog_by_id.query import GetDialogByIdQuery
 from app.application.queries.dialogues.get_dialog_list.query import GetDialogListQuery
+from app.application.queries.dialogues.get_link_preview.query import GetLinkPreviewQuery
 from app.application.queries.dialogues.get_message_by_id.query import (
     GetMessageByIdQuery,
 )
@@ -67,15 +82,23 @@ from app.application.queries.dialogues.get_message_history.query import (
 from app.application.queries.dialogues.get_message_readers.query import (
     GetMessageReadersQuery,
 )
+from app.application.queries.dialogues.get_shared_content.query import (
+    GetSharedContentQuery,
+)
 from app.application.queries.dialogues.get_sync_events.query import GetSyncEventsQuery
+from app.application.queries.groups.get_avatar_download.query import (
+    GetAvatarDownloadQuery,
+)
 from app.application.queries.groups.get_group_by_id.query import GetGroupByIdQuery
 from app.application.queries.limits import MAX_PAGE_SIZE
 from app.domain.limits import (
     MAX_GROUP_MEMBERS,
     MAX_GROUP_TITLE_LENGTH,
+    MAX_MESSAGE_ATTACHMENTS,
     MAX_MESSAGE_TEXT_LENGTH,
 )
 from app.domain.policies.message_delivery import MessageDeliveryStatus
+from app.domain.policies.shared_content import SharedKind
 from app.domain.value_objects.message_text import normalize_message_text
 from app.infrastructure.bootstrap.messaging import MessagingRuntime
 from app.infrastructure.security.access_tokens import InvalidAccessTokenError
@@ -112,6 +135,15 @@ class TransferOwnershipRequest(HTTPModel):
     new_owner_id: UUID
 
 
+class SetAvatarRequest(HTTPModel):
+    object_id: UUID
+
+
+class DownloadTicketResponse(HTTPModel):
+    url: str
+    expires_at: datetime
+
+
 class GroupResponse(HTTPModel):
     dialog_id: UUID
     kind: Literal["GROUP"]
@@ -121,6 +153,9 @@ class GroupResponse(HTTPModel):
     version: int
     avatar_object_id: UUID | None
     created_at: datetime
+    last_member_added_at: datetime | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @classmethod
     def from_dto(cls, group: GroupDialogDTO) -> Self:
@@ -133,6 +168,7 @@ class GroupResponse(HTTPModel):
             version=group.version,
             avatar_object_id=group.avatar_object_id,
             created_at=group.created_at,
+            last_member_added_at=group.last_member_added_at,
         )
 
 
@@ -154,6 +190,12 @@ MessageTextInput = Annotated[
 class SendTextRequest(HTTPModel):
     client_message_id: UUID
     text: MessageTextInput = Field(min_length=1)
+
+
+class SendAttachmentsRequest(HTTPModel):
+    client_message_id: UUID
+    text: MessageTextInput | None = Field(default=None)
+    attachment_ids: tuple[UUID, ...] = Field(max_length=MAX_MESSAGE_ATTACHMENTS)
 
 
 class EditTextRequest(HTTPModel):
@@ -225,6 +267,9 @@ class MessageResponse(HTTPModel):
     sent_at: datetime
     edited_at: datetime | None
     is_edited: bool
+    attachments: tuple[AttachmentSnapshotDTO, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
     delivery_status: MessageDeliveryStatus | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -245,6 +290,7 @@ class MessageResponse(HTTPModel):
             sent_at=message.created_at,
             edited_at=message.edited_at,
             is_edited=message.is_edited,
+            attachments=message.attachments,
             delivery_status=delivery_status,
         )
 
@@ -331,6 +377,30 @@ class SentResponse(HTTPModel):
 
 class HistoryResponse(HTTPModel):
     items: tuple[MessageSnapshotResponse, ...]
+    next_cursor: str | None
+
+
+class LinkPreviewRequest(HTTPModel):
+    message_id: UUID
+    version: int = Field(ge=1)
+    ordinal: int = Field(ge=0, le=65535)
+
+
+class SharedItemResponse(HTTPModel):
+    message_id: UUID
+    sender_id: UUID
+    sent_at: datetime
+    position: int
+    version: int
+    kind: SharedKind
+    ordinal: int
+    object_id: UUID | None
+    url: str | None
+    attachment: AttachmentSnapshotDTO | None
+
+
+class SharedResponse(HTTPModel):
+    items: tuple[SharedItemResponse, ...]
     next_cursor: str | None
 
 
@@ -690,11 +760,14 @@ async def dialog(
     authorization: Annotated[str | None, Header()] = None,
     view: View = "v1",
     message_view: MessageView = "v1",
+    include_profiles: Annotated[bool, Query(alias="includeProfiles")] = True,
 ) -> DialogResponse:
     response.headers["Cache-Control"] = "private, no-store"
     detail = await runtime.get_dialog_by_id.detail(
         GetDialogByIdQuery(actor_id=actor, dialog_id=dialog_id),
-        viewer_credential=authorization if view == "groups-v1" else None,
+        viewer_credential=authorization
+        if view == "groups-v1" and include_profiles
+        else None,
     )
     value = detail.dialog
     card = DialogResponse.from_dto(value, message_view)
@@ -715,7 +788,7 @@ async def dialog(
 @router.post("/{dialog_id}/messages", response_model=SentResponse)
 async def send(
     dialog_id: UUID,
-    body: SendTextRequest,
+    body: SendTextRequest | SendAttachmentsRequest,
     actor: Actor,
     runtime: Runtime,
     response: Response,
@@ -728,9 +801,88 @@ async def send(
             actor_id=actor,
             client_message_id=body.client_message_id,
             text=body.text,
+            attachment_ids=body.attachment_ids
+            if isinstance(body, SendAttachmentsRequest)
+            else (),
         )
     )
     return SentResponse(message=message_response(result.message, message_view))
+
+
+@router.put("/{dialog_id}/avatar", response_model=GroupResponse)
+async def set_avatar(
+    dialog_id: UUID,
+    body: SetAvatarRequest,
+    actor: Actor,
+    runtime: Runtime,
+    idempotency_key: Annotated[UUID7, Header(alias="Idempotency-Key")],
+) -> GroupResponse:
+    return GroupResponse.from_dto(
+        await runtime.change_group_avatar(
+            ChangeGroupAvatarCommand(
+                dialog_id=dialog_id,
+                actor_id=actor,
+                command_id=idempotency_key,
+                avatar_object_id=body.object_id,
+            )
+        )
+    )
+
+
+@router.delete("/{dialog_id}/avatar", response_model=GroupResponse)
+async def remove_avatar(
+    dialog_id: UUID,
+    actor: Actor,
+    runtime: Runtime,
+    idempotency_key: Annotated[UUID7, Header(alias="Idempotency-Key")],
+) -> GroupResponse:
+    return GroupResponse.from_dto(
+        await runtime.remove_group_avatar(
+            RemoveGroupAvatarCommand(
+                dialog_id=dialog_id,
+                actor_id=actor,
+                command_id=idempotency_key,
+            )
+        )
+    )
+
+
+@router.get("/{dialog_id}/avatar/download", response_model=DownloadTicketResponse)
+async def avatar_download(
+    dialog_id: UUID,
+    actor: Actor,
+    runtime: Runtime,
+    response: Response,
+) -> DownloadTicketResponse:
+    response.headers["Cache-Control"] = "private, no-store"
+    ticket = await runtime.get_avatar_download(
+        GetAvatarDownloadQuery(actor_id=actor, dialog_id=dialog_id)
+    )
+    return DownloadTicketResponse(url=ticket.url, expires_at=ticket.expires_at)
+
+
+@router.get(
+    "/{dialog_id}/messages/{message_id}/attachments/{object_id}/download",
+    response_model=DownloadTicketResponse,
+)
+async def attachment_download(
+    dialog_id: UUID,
+    message_id: UUID,
+    object_id: UUID,
+    actor: Actor,
+    runtime: Runtime,
+    response: Response,
+) -> DownloadTicketResponse:
+    response.headers["Cache-Control"] = "private, no-store"
+    ticket = await runtime.get_attachment_download(
+        GetAttachmentDownloadQuery(
+            actor_id=actor,
+            dialog_id=dialog_id,
+            message_id=message_id,
+            object_id=object_id,
+        )
+    )
+    return DownloadTicketResponse(url=ticket.url, expires_at=ticket.expires_at)
 
 
 @router.post("/{dialog_id}/receipts", response_model=AdvanceReceiptResponse)
@@ -753,6 +905,70 @@ async def advance_receipt(
     return AdvanceReceiptResponse(
         watermark=ReceiptWatermarkResponse.from_dto(result.watermark),
         changed=result.changed,
+    )
+
+
+@router.post("/{dialog_id}/link-previews/request")
+async def link_preview(
+    dialog_id: UUID,
+    body: LinkPreviewRequest,
+    actor: Actor,
+    runtime: Runtime,
+    response: Response,
+) -> LinkPreview:
+    response.headers["Cache-Control"] = "private, no-store"
+    try:
+        return await runtime.get_link_preview(
+            GetLinkPreviewQuery(
+                actor_id=actor,
+                dialog_id=dialog_id,
+                message_id=body.message_id,
+                version=body.version,
+                ordinal=body.ordinal,
+            )
+        )
+    except PreviewUnavailableError as error:
+        raise HTTPException(503, "preview unavailable") from error
+
+
+@router.get("/{dialog_id}/shared", response_model=SharedResponse)
+async def shared_content(
+    dialog_id: UUID,
+    actor: Actor,
+    runtime: Runtime,
+    response: Response,
+    kind: Annotated[SharedKind, Query(alias="type")],
+    cursor: Cursor = None,
+    limit: Limit = 30,
+) -> SharedResponse:
+    response.headers["Cache-Control"] = "private, no-store"
+    scope = f"shared:v1:{dialog_id}:{kind.value}:desc"
+    decoded = runtime.cursors.decode(cursor, actor, scope) if cursor else None
+    page = await runtime.get_shared_content(
+        GetSharedContentQuery(
+            actor_id=actor,
+            dialog_id=dialog_id,
+            kind=kind,
+            limit=limit,
+            start=decoded.after if decoded else None,
+            ordinal=decoded.ordinal if decoded else 0,
+            through=decoded.through if decoded else None,
+        )
+    )
+    return SharedResponse(
+        items=tuple(
+            SharedItemResponse.model_validate(item, from_attributes=True)
+            for item in page.items
+        ),
+        next_cursor=runtime.cursors.encode(
+            actor,
+            scope,
+            after=page.resume_position,
+            through=page.through,
+            ordinal=page.resume_ordinal,
+        )
+        if page.resume_position
+        else None,
     )
 
 

@@ -52,6 +52,9 @@ from app.infrastructure.persistence.cassandra.projections.journal import (
     RemovalNotice,
     UserProjectionJournal,
 )
+from app.infrastructure.persistence.cassandra.projections.shared_content import (
+    SharedContentIndex,
+)
 from app.infrastructure.persistence.cassandra.recovery.groups import (
     RecoverableGroupCommands,
 )
@@ -76,6 +79,7 @@ class CassandraMessageViews:
         self.journal = UserProjectionJournal(self.session)
         self.groups = RecoverableGroupCommands(self, outbox=group_outbox)
         self.authors = CassandraHistoryAuthors(self.session)
+        self.shared = SharedContentIndex(self.session)
 
     @storage_boundary
     async def ensure_removal_notice(
@@ -183,6 +187,9 @@ class CassandraMessageViews:
             ),
             (message.dialog_id, message.id, payload),
         )
+        await self.shared.record(message)
+        if message.position.value == 1:
+            await self.shared.mark_complete(message.dialog_id)
 
     @storage_boundary
     async def store_message_update(self, message: Message) -> None:
@@ -199,6 +206,7 @@ class CassandraMessageViews:
             ("dialog_id", "message_id"),
             (message.dialog_id, message.id),
         )
+        await self.shared.record(message)
 
     async def _store_current(
         self,

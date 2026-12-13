@@ -4,6 +4,7 @@ from typing import Literal
 from uuid import UUID, uuid5, uuid7
 
 from app.application.dto.groups import GroupDialogDTO
+from app.application.dto.messages import attachment_snapshots
 from app.application.events.models import (
     AttachmentSnapshotDTO,
     EventEnvelope,
@@ -68,7 +69,7 @@ class EventFactory:
             sender_id=message.sender_id,
             sent_at=message.created_at,
             text=message.text_value,
-            attachments=attachments,
+            attachments=attachments or attachment_snapshots(message),
         )
         payload = MessagePersistedPayload(
             target_user_id=message.sender_id,
@@ -114,7 +115,7 @@ class EventFactory:
             sender_id=message.sender_id,
             sent_at=message.created_at,
             text=message.text_value,
-            attachments=attachments,
+            attachments=attachments or attachment_snapshots(message),
         )
         events: list[OutboxMessage] = []
         for recipient_id in recipient_ids:
