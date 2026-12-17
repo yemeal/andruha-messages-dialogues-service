@@ -148,9 +148,6 @@ REQUIRED_TABLES = frozenset(
         "message_sends",
         "work_rows",
         "message_history",
-        "shared_positions",
-        "shared_buckets",
-        "shared_coverage",
         "message_lookup",
         "user_projection_state",
         "user_projection_results",
@@ -256,6 +253,7 @@ class MessageWrites:
         }
         if not tables >= REQUIRED_TABLES:
             raise StorageUnavailableError("Messages migrations are required")
+        await self.views.shared.validate_schema(tables)
         columns = (
             "acceptance, command_origin" if require_command_origin else "acceptance"
         )

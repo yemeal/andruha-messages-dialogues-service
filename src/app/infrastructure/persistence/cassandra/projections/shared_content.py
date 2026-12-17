@@ -28,6 +28,11 @@ from app.infrastructure.persistence.cassandra.repositories.message_acceptance im
 MAX_BLOCKS = 4
 MAX_BUCKETS = 4
 MAX_CANDIDATES = 100
+INDEX_TABLES = frozenset({"shared_positions", "shared_buckets", "shared_coverage"})
+
+
+class _Table(BaseModel):
+    table_name: str
 
 
 class _Head(BaseModel):
@@ -51,9 +56,41 @@ class _Coverage(BaseModel):
 class SharedContentIndex:
     def __init__(self, session: AsyncCassandraSession) -> None:
         self._session = session
+        self._indexed: bool | None = None
+
+    async def validate_schema(self, tables: set[str]) -> None:
+        """Разрешает чтение истории без индекса только до миграции V010."""
+        present = tables & INDEX_TABLES
+        if present == INDEX_TABLES:
+            self._indexed = True
+            return
+        if present or self._indexed or "cqltrack_history" not in tables:
+            raise StorageUnavailableError("Incomplete shared content index")
+        migration = await self._session.execute(
+            quorum("SELECT version FROM cqltrack_history WHERE version=10")
+        )
+        if migration.one() is not None:
+            raise StorageUnavailableError("Missing shared content index after V010")
+        self._indexed = False
+
+    async def _has_index(self) -> bool:
+        if self._indexed is None:
+            page = await self._session.execute(
+                "SELECT table_name FROM system_schema.tables WHERE keyspace_name=%s",
+                (self._session.keyspace,),
+            )
+            await self.validate_schema(
+                {
+                    _Table.model_validate(row, from_attributes=True).table_name
+                    for row in page.current_rows
+                }
+            )
+        return bool(self._indexed)
 
     async def record(self, message: Message) -> None:
         """Повторы безопасны. Метки старых версий не дают права на выдачу."""
+        if not await self._has_index():
+            return
         position = message.position.value
         bucket = (position - 1) // BUCKET_SIZE
         for kind in {item.kind for item in shared_parts(message)}:
@@ -71,6 +108,8 @@ class SharedContentIndex:
             )
 
     async def mark_complete(self, dialog_id: UUID) -> None:
+        if not await self._has_index():
+            return
         await self._session.execute(
             quorum(
                 "INSERT INTO shared_coverage (dialog_id,first_position) VALUES (%s,1)"
@@ -96,6 +135,9 @@ class SharedContentIndex:
     ) -> tuple[list[int], int]:
         if not top:
             return [], 0
+        if not await self._has_index():
+            floor = max(0, top - MAX_CANDIDATES)
+            return list(range(top, floor, -1)), floor
         coverage = await self._session.execute(
             quorum("SELECT first_position FROM shared_coverage WHERE dialog_id=%s"),
             (dialog_id,),
