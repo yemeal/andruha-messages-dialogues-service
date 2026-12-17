@@ -1,6 +1,8 @@
 from uuid import UUID
 
-from app.application.ports.objects.attachments import MediaDownload
+from pydantic import Field
+
+from app.application.ports.objects.attachments import MediaDownload, MediaVariant
 from app.application.queries.base import BaseQuery
 
 
@@ -9,3 +11,4 @@ class GetAttachmentDownloadQuery(BaseQuery[MediaDownload]):
     dialog_id: UUID
     message_id: UUID
     object_id: UUID
+    variant: MediaVariant = Field(default=MediaVariant.ORIGINAL)

@@ -13,7 +13,10 @@ from app.application.ports.objects.attachments import (
     AttachmentsUnavailableError,
     MediaDownload,
     MediaPurpose,
+    MediaVariant,
     ObjectNotUsableError,
+    VariantPendingError,
+    VariantUnavailableError,
 )
 from app.core.messaging import MessagingSettings
 from app.domain.value_objects.message_content import AttachmentSnapshot
@@ -68,11 +71,15 @@ class HTTPObjectStorage:
             raise AttachmentsUnavailableError() from error
 
     async def create_download(
-        self, object_id: UUID, purpose: MediaPurpose
+        self,
+        object_id: UUID,
+        purpose: MediaPurpose,
+        variant: MediaVariant = MediaVariant.ORIGINAL,
     ) -> MediaDownload:
-        response = await self._post(
-            f"{object_id}/download-ticket", {"purpose": purpose.value}
-        )
+        payload: dict[str, str | list[str]] = {"purpose": purpose.value}
+        if variant != MediaVariant.ORIGINAL:
+            payload["variant"] = variant.value
+        response = await self._post(f"{object_id}/download-ticket", payload)
         try:
             ticket = DownloadResponse.model_validate_json(response.content)
             url = urlsplit(ticket.url)
@@ -93,6 +100,16 @@ class HTTPObjectStorage:
             raise AttachmentsUnavailableError() from error
         if response.status_code == 404:
             raise ObjectNotUsableError()
+        if "variant" in payload and response.status_code in {409, 422}:
+            try:
+                body = response.json()
+            except ValueError as error:
+                raise AttachmentsUnavailableError() from error
+            code = body.get("code") if isinstance(body, dict) else None
+            if response.status_code == 409 and code == "storage.variant_pending":
+                raise VariantPendingError()
+            if response.status_code == 422 and code == "storage.variant_unavailable":
+                raise VariantUnavailableError()
         if response.status_code != 200:
             raise AttachmentsUnavailableError()
         return response

@@ -39,7 +39,7 @@ class GetAttachmentDownloadHandler:
             raise MessageNotFoundError(query.message_id)
         try:
             return await self._storage.create_download(
-                query.object_id, MediaPurpose.ATTACHMENT
+                query.object_id, MediaPurpose.ATTACHMENT, query.variant
             )
         except ObjectNotUsableError as error:
             raise MessageNotFoundError(query.message_id) from error

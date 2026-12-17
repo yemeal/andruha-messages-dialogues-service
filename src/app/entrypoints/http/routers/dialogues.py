@@ -63,6 +63,7 @@ from app.application.dto.messages import (
 from app.application.dto.receipts import ReceiptCheckpointDTO, ReceiptWatermarkDTO
 from app.application.dto.sync import SyncEntry
 from app.application.exceptions.dependencies import StorageUnavailableError
+from app.application.ports.objects.attachments import MediaVariant
 from app.application.ports.queries.link_previews import (
     LinkPreview,
     PreviewUnavailableError,
@@ -86,6 +87,11 @@ from app.application.queries.dialogues.get_shared_content.query import (
     GetSharedContentQuery,
 )
 from app.application.queries.dialogues.get_sync_events.query import GetSyncEventsQuery
+from app.application.queries.dialogues.get_thumbnail_tickets.query import (
+    MAX_THUMBNAILS,
+    GetThumbnailTicketsQuery,
+    ThumbnailFailure,
+)
 from app.application.queries.groups.get_avatar_download.query import (
     GetAvatarDownloadQuery,
 )
@@ -142,6 +148,15 @@ class SetAvatarRequest(HTTPModel):
 class DownloadTicketResponse(HTTPModel):
     url: str
     expires_at: datetime
+
+
+class ThumbnailRequest(HTTPModel):
+    message_id: UUID
+    object_id: UUID
+
+
+class ThumbnailError(HTTPModel):
+    code: ThumbnailFailure
 
 
 class GroupResponse(HTTPModel):
@@ -847,6 +862,32 @@ async def remove_avatar(
     )
 
 
+@router.post("/{dialog_id}/attachments/thumbnails")
+async def thumbnail_tickets(
+    dialog_id: UUID,
+    items: Annotated[
+        tuple[ThumbnailRequest, ...], Body(min_length=1, max_length=MAX_THUMBNAILS)
+    ],
+    actor: Actor,
+    runtime: Runtime,
+    response: Response,
+) -> tuple[DownloadTicketResponse | ThumbnailError, ...]:
+    response.headers["Cache-Control"] = "private, no-store"
+    results = await runtime.get_thumbnail_tickets(
+        GetThumbnailTicketsQuery(
+            actor_id=actor,
+            dialog_id=dialog_id,
+            items=tuple((item.message_id, item.object_id) for item in items),
+        )
+    )
+    return tuple(
+        ThumbnailError(code=result)
+        if isinstance(result, ThumbnailFailure)
+        else DownloadTicketResponse(url=result.url, expires_at=result.expires_at)
+        for result in results
+    )
+
+
 @router.get("/{dialog_id}/avatar/download", response_model=DownloadTicketResponse)
 async def avatar_download(
     dialog_id: UUID,
@@ -872,6 +913,7 @@ async def attachment_download(
     actor: Actor,
     runtime: Runtime,
     response: Response,
+    variant: MediaVariant = MediaVariant.ORIGINAL,
 ) -> DownloadTicketResponse:
     response.headers["Cache-Control"] = "private, no-store"
     ticket = await runtime.get_attachment_download(
@@ -880,6 +922,7 @@ async def attachment_download(
             dialog_id=dialog_id,
             message_id=message_id,
             object_id=object_id,
+            variant=variant,
         )
     )
     return DownloadTicketResponse(url=ticket.url, expires_at=ticket.expires_at)

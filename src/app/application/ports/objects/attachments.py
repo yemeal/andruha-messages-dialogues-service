@@ -16,6 +16,20 @@ class ObjectNotUsableError(Exception):
     """Объект не готов, не принадлежит владельцу или имеет другое назначение."""
 
 
+class VariantPendingError(Exception):
+    """Запрошенное представление ещё формируется."""
+
+
+class VariantUnavailableError(Exception):
+    """Объект не поддерживает это представление или обработка завершилась ошибкой."""
+
+
+class MediaVariant(StrEnum):
+    ORIGINAL = "original"
+    THUMBNAIL = "thumbnail"
+    PREVIEW = "preview"
+
+
 class MediaPurpose(StrEnum):
     ATTACHMENT = "message_attachment"
     AVATAR = "avatar"
@@ -28,7 +42,10 @@ class MediaDownload(BaseDTO):
 
 class MediaDownloadProtocol(Protocol):
     async def create_download(
-        self, object_id: UUID, purpose: MediaPurpose
+        self,
+        object_id: UUID,
+        purpose: MediaPurpose,
+        variant: MediaVariant = MediaVariant.ORIGINAL,
     ) -> MediaDownload: ...
 
 

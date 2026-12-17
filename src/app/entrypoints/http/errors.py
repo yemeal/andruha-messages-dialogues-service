@@ -27,6 +27,8 @@ from app.application.exceptions.groups import (
 from app.application.ports.objects.attachments import (
     AttachmentsUnavailableError,
     ObjectNotUsableError,
+    VariantPendingError,
+    VariantUnavailableError,
 )
 from app.domain.exceptions.base import DomainError
 from app.domain.exceptions.dialogues import NotDialogParticipantError
@@ -144,6 +146,10 @@ def install_errors(app: FastAPI) -> None:
             )
         elif isinstance(error, InvalidCursorError):
             code, detail, status = "invalid_cursor", "invalid cursor", 400
+        elif isinstance(error, VariantPendingError):
+            code, detail, status = "variant_pending", "media is being prepared", 409
+        elif isinstance(error, VariantUnavailableError):
+            code, detail, status = "variant_unavailable", "media is unavailable", 422
         elif isinstance(error, AttachmentsDisabledError):
             code, detail, status = "media_not_available", "media is not enabled", 503
         elif isinstance(error, AttachmentsUnavailableError):
@@ -166,7 +172,11 @@ def install_errors(app: FastAPI) -> None:
             status_code=status,
             headers={
                 "Cache-Control": "no-store",
-                **({"Retry-After": "1"} if status == 503 else {}),
+                **(
+                    {"Retry-After": "1"}
+                    if status == 503 or isinstance(error, VariantPendingError)
+                    else {}
+                ),
             },
         )
 
@@ -191,6 +201,8 @@ def install_errors(app: FastAPI) -> None:
         InvalidCursorError,
         AttachmentsUnavailableError,
         ObjectNotUsableError,
+        VariantPendingError,
+        VariantUnavailableError,
         RequestValidationError,
     ):
         app.add_exception_handler(error_type, map_error)

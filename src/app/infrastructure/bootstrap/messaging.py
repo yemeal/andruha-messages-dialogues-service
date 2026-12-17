@@ -68,6 +68,7 @@ from app.application.ports.objects.attachments import (
     AttachmentVerifierProtocol,
     MediaDownload,
     MediaPurpose,
+    MediaVariant,
 )
 from app.application.ports.queries.link_previews import LinkPreviews
 from app.application.queries.dialogues.get_attachment_download.handler import (
@@ -99,6 +100,9 @@ from app.application.queries.dialogues.get_shared_content.handler import (
 )
 from app.application.queries.dialogues.get_sync_events.handler import (
     GetSyncEventsHandler,
+)
+from app.application.queries.dialogues.get_thumbnail_tickets.handler import (
+    GetThumbnailTicketsHandler,
 )
 from app.application.queries.groups.get_avatar_download.handler import (
     GetAvatarDownloadHandler,
@@ -170,7 +174,10 @@ class TextOnlyAttachments:
         raise AttachmentsDisabledError()
 
     async def create_download(
-        self, object_id: UUID, purpose: MediaPurpose
+        self,
+        object_id: UUID,
+        purpose: MediaPurpose,
+        variant: MediaVariant = MediaVariant.ORIGINAL,
     ) -> MediaDownload:
         raise AttachmentsDisabledError()
 
@@ -333,6 +340,9 @@ class MessagingRuntime(MessageWrites):
         )
         self.get_attachment_download = GetAttachmentDownloadHandler(
             self.get_message_by_id, media_downloads
+        )
+        self.get_thumbnail_tickets = GetThumbnailTicketsHandler(
+            self.get_attachment_download
         )
         self.get_avatar_download = GetAvatarDownloadHandler(
             self.get_group_by_id, media_downloads
