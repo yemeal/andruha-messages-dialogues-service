@@ -1,3 +1,5 @@
+import base64
+import binascii
 from collections.abc import Iterable
 from typing import Annotated, Any, Self
 from uuid import UUID
@@ -16,6 +18,8 @@ from app.domain.value_objects.object_id import ObjectId
 MAX_ATTACHMENT_BYTES = 25 * 1024**2
 MAX_TOTAL_ATTACHMENT_BYTES = 50 * 1024**2
 MAX_ATTACHMENT_NAME_LENGTH = 255
+MAX_MICRO_PREVIEW_BYTES = 512
+MAX_MICRO_PREVIEW_BASE64_LENGTH = 4 * ((MAX_MICRO_PREVIEW_BYTES + 2) // 3)
 
 
 class AttachmentSnapshot(DomainModel):
@@ -35,6 +39,36 @@ class AttachmentSnapshot(DomainModel):
     as_file: bool = Field(
         default=False, strict=True, exclude_if=lambda value: not value
     )
+    micro_preview: str | None = Field(
+        default=None,
+        max_length=MAX_MICRO_PREVIEW_BASE64_LENGTH,
+        exclude_if=lambda value: value is None,
+    )
+
+    @model_validator(mode="after")
+    def _validate_micro_preview(self) -> Self:
+        if self.micro_preview is None:
+            return self
+        if self.as_file or self.media_type not in {
+            "image/jpeg",
+            "image/png",
+            "image/gif",
+            "image/webp",
+            "video/mp4",
+        }:
+            raise ValueError("micro preview is only available for visual media")
+        try:
+            data = base64.b64decode(self.micro_preview, validate=True)
+        except (binascii.Error, ValueError) as error:
+            raise ValueError("invalid micro preview") from error
+        if (
+            not 12 < len(data) <= MAX_MICRO_PREVIEW_BYTES
+            or data[:4] != b"RIFF"
+            or data[8:12] != b"WEBP"
+            or base64.b64encode(data).decode("ascii") != self.micro_preview
+        ):
+            raise ValueError("invalid micro preview")
+        return self
 
 
 class MessageContent(DomainModel):
