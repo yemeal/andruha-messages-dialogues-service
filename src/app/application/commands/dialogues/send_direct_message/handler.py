@@ -13,7 +13,10 @@ from app.application.exceptions.groups import (
     DialogNotFoundError,
     MessageSendConflictError,
 )
-from app.application.ports.objects.attachments import AttachmentVerifierProtocol
+from app.application.ports.objects.attachments import (
+    AttachmentVerifierProtocol,
+    verified_message_content,
+)
 from app.application.ports.persistence.repositories.direct_dialogues import (
     DirectDialogRepositoryProtocol,
 )
@@ -64,8 +67,9 @@ class SendDirectMessageHandler:
                 raise MessageSendConflictError()
             return SendDirectMessageResult(message=message_snapshot(existing))
 
-        if content.attachments:
-            await self._attachments.require_ready(command.actor_id, content.attachments)
+        content = await verified_message_content(
+            self._attachments, command.actor_id, content
+        )
 
         last_pos = await self._direct_messages.get_last_position(command.dialog_id)
         message = MessagePostingPolicy.create_message(

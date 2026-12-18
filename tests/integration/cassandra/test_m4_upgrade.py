@@ -97,7 +97,12 @@ async def test_m4_upgrade_preserves_v006_send_cursors_and_pending_event(
     )
 
     upgraded = MigrationRunner(session)
-    assert [migration.version for migration in await upgraded.migrate()] == [7, 8, 9]
+    assert [migration.version for migration in await upgraded.migrate()] == [
+        7,
+        8,
+        9,
+        10,
+    ]
     current_history = await upgraded.history()
     assert [record.checksum for record in current_history[:6]] == [
         record.checksum for record in previous_history
