@@ -13,6 +13,29 @@ from app.domain.limits import MAX_MESSAGE_ATTACHMENTS
 from app.domain.value_objects.message_text import MessageText
 from app.domain.value_objects.object_id import ObjectId
 
+MAX_ATTACHMENT_BYTES = 25 * 1024**2
+MAX_TOTAL_ATTACHMENT_BYTES = 50 * 1024**2
+MAX_ATTACHMENT_NAME_LENGTH = 255
+
+
+class AttachmentSnapshot(DomainModel):
+    """Неизменяемые метаданные проверенного объекта."""
+
+    object_id: UUID
+    media_type: str = Field(min_length=1, max_length=255)
+    size_bytes: int = Field(ge=1, le=MAX_ATTACHMENT_BYTES)
+    sha256_base64: str = Field(pattern=r"^[A-Za-z0-9+/]{43}=$")
+    file_name: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=MAX_ATTACHMENT_NAME_LENGTH,
+        pattern=r"^[^/\\\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]+$",
+        exclude_if=lambda value: value is None,
+    )
+    as_file: bool = Field(
+        default=False, strict=True, exclude_if=lambda value: not value
+    )
+
 
 class MessageContent(DomainModel):
     """
@@ -30,6 +53,9 @@ class MessageContent(DomainModel):
         tuple[ObjectId, ...],
         Field(default=(), description="Идентификаторы объектов в порядке отправки."),
     ]
+    attachment_snapshots: tuple[AttachmentSnapshot, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
 
     @field_validator("text", mode="before")
     @classmethod
@@ -50,6 +76,13 @@ class MessageContent(DomainModel):
             raise InvalidMessageAttachmentsError()
         if len(self.attachments) != len(set(self.attachments)):
             raise InvalidMessageAttachmentsError()
+        if self.attachment_snapshots and (
+            tuple(item.object_id for item in self.attachment_snapshots)
+            != tuple(item.value for item in self.attachments)
+            or sum(item.size_bytes for item in self.attachment_snapshots)
+            > MAX_TOTAL_ATTACHMENT_BYTES
+        ):
+            raise InvalidMessageAttachmentsError()
         return self
 
     @field_serializer("attachments")
@@ -69,9 +102,16 @@ class MessageContent(DomainModel):
         *,
         text: str | MessageText | None = None,
         attachments: Iterable[ObjectId | UUID] = (),
+        attachment_snapshots: tuple[AttachmentSnapshot, ...] = (),
     ) -> Self:
         """Создаёт содержимое из текста, вложений или обеих частей."""
-        return cls.model_validate({"text": text, "attachments": tuple(attachments)})
+        return cls.model_validate(
+            {
+                "text": text,
+                "attachments": tuple(attachments),
+                "attachment_snapshots": attachment_snapshots,
+            }
+        )
 
     @property
     def text_value(self) -> str | None:

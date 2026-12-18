@@ -24,6 +24,12 @@ from app.application.exceptions.groups import (
     MessageSendConflictError,
     MessageVersionConflictError,
 )
+from app.application.ports.objects.attachments import (
+    AttachmentsUnavailableError,
+    ObjectNotUsableError,
+    VariantPendingError,
+    VariantUnavailableError,
+)
 from app.domain.exceptions.base import DomainError
 from app.domain.exceptions.dialogues import NotDialogParticipantError
 from app.domain.exceptions.groups import CannotRemoveOwnerError
@@ -33,7 +39,7 @@ from app.domain.exceptions.messages import (
     NotMessageAuthorError,
 )
 from app.domain.exceptions.receipts import NotIncomingMessageError
-from app.infrastructure.bootstrap.messaging import AttachmentsUnavailableError
+from app.infrastructure.bootstrap.messaging import AttachmentsDisabledError
 from app.infrastructure.security.cursors import ExpiredCursorError, InvalidCursorError
 
 
@@ -140,8 +146,24 @@ def install_errors(app: FastAPI) -> None:
             )
         elif isinstance(error, InvalidCursorError):
             code, detail, status = "invalid_cursor", "invalid cursor", 400
-        elif isinstance(error, AttachmentsUnavailableError):
+        elif isinstance(error, VariantPendingError):
+            code, detail, status = "variant_pending", "media is being prepared", 409
+        elif isinstance(error, VariantUnavailableError):
+            code, detail, status = "variant_unavailable", "media is unavailable", 422
+        elif isinstance(error, AttachmentsDisabledError):
             code, detail, status = "media_not_available", "media is not enabled", 503
+        elif isinstance(error, AttachmentsUnavailableError):
+            code, detail, status = (
+                "attachment_validation_unavailable",
+                "retry the same operation",
+                503,
+            )
+        elif isinstance(error, ObjectNotUsableError):
+            code, detail, status = (
+                "attachment_not_usable",
+                "object is unavailable for this use",
+                422,
+            )
         content = {"code": code, "detail": detail}
         if isinstance(error, DialogProjectionsIncompleteError):
             content["dialogId"] = str(error.dialog_id)
@@ -150,7 +172,11 @@ def install_errors(app: FastAPI) -> None:
             status_code=status,
             headers={
                 "Cache-Control": "no-store",
-                **({"Retry-After": "1"} if status == 503 else {}),
+                **(
+                    {"Retry-After": "1"}
+                    if status == 503 or isinstance(error, VariantPendingError)
+                    else {}
+                ),
             },
         )
 
@@ -174,6 +200,9 @@ def install_errors(app: FastAPI) -> None:
         DomainError,
         InvalidCursorError,
         AttachmentsUnavailableError,
+        ObjectNotUsableError,
+        VariantPendingError,
+        VariantUnavailableError,
         RequestValidationError,
     ):
         app.add_exception_handler(error_type, map_error)

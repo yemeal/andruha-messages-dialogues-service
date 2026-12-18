@@ -2,6 +2,8 @@ from datetime import datetime
 from typing import Self
 from uuid import UUID
 
+from pydantic import Field
+
 from app.application.dto.base import BaseDTO
 from app.domain.aggregates.group_dialog import GroupDialog
 
@@ -15,6 +17,9 @@ class GroupDialogDTO(BaseDTO):
     version: int
     created_at: datetime
     updated_at: datetime | None
+    last_member_added_at: datetime | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @classmethod
     def from_domain(cls, group: GroupDialog) -> Self:
@@ -31,4 +36,5 @@ class GroupDialogDTO(BaseDTO):
             version=group.version,
             created_at=group.created_at,
             updated_at=group.updated_at,
+            last_member_added_at=group.last_member_added_at,
         )

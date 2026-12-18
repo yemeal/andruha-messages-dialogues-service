@@ -24,6 +24,10 @@ from app.application.exceptions.groups import (
     ConcurrentModificationError,
     GroupReadConflictError,
 )
+from app.application.ports.objects.attachments import (
+    AttachmentsUnavailableError,
+    AttachmentVerifierProtocol,
+)
 from app.application.services.outbox_publisher import (
     OutboxPublisher,
     PublishUnavailableError,
@@ -35,7 +39,6 @@ from app.entrypoints.messaging.health import (
     readiness_path,
     watch_readiness,
 )
-from app.infrastructure.bootstrap.messaging import AttachmentsUnavailableError
 from app.infrastructure.messaging.command_execution import CassandraCommandExecution
 from app.infrastructure.messaging.kafka_commands import (
     COMMAND_TOPIC,
@@ -44,6 +47,7 @@ from app.infrastructure.messaging.kafka_commands import (
 )
 from app.infrastructure.messaging.kafka_connection import load_broker_options
 from app.infrastructure.messaging.kafka_publisher import KafkaEventPublisher
+from app.infrastructure.object_storage import object_storage_connection
 from app.infrastructure.persistence.cassandra.driver.async_session import (
     AsyncCassandraSession,
 )
@@ -153,6 +157,7 @@ async def consume_commands(
     send_rejection_sync_enabled: bool = True,
     command_result_publish_enabled: bool = False,
     ready_file: Path | None = None,
+    attachments: AttachmentVerifierProtocol | None = None,
 ) -> None:
     assignment = _AssignmentEpoch()
     client = AIOKafkaConsumer(
@@ -182,6 +187,7 @@ async def consume_commands(
         receipt_writes_enabled=receipt_writes_enabled,
         send_rejection_sync_enabled=send_rejection_sync_enabled,
         publish_result=result_publisher.publish_message if result_publisher else None,
+        attachments=attachments,
     )
 
     async def dependencies_ready() -> bool:
@@ -258,7 +264,10 @@ async def main() -> None:
         sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)
     }
     try:
-        async with cassandra_connection(config) as session:
+        async with (
+            cassandra_connection(config) as session,
+            object_storage_connection(settings) as attachments,
+        ):
             await consume_commands(
                 session,
                 broker_options,
@@ -268,6 +277,7 @@ async def main() -> None:
                 send_rejection_sync_enabled=settings.send_rejection_sync_enabled,
                 command_result_publish_enabled=settings.command_result_publish_enabled,
                 ready_file=ready_file,
+                attachments=attachments,
             )
     finally:
         for sig, handler in previous.items():
