@@ -3,9 +3,9 @@ name: CI
 on:
   workflow_call:
   pull_request:
-    branches: [dev, prod, main]
+    branches: [dev, prod]
   push:
-    branches: [dev, prod, main]
+    branches: [dev, prod]
   workflow_dispatch:
 
 permissions:
@@ -144,12 +144,14 @@ jobs:
       cassandra:
         image: cassandra:5.0.8-bookworm
         env:
-          MAX_HEAP_SIZE: 512M
-          HEAP_NEWSIZE: 128M
+          MAX_HEAP_SIZE: 1536M
+          HEAP_NEWSIZE: 256M
         ports:
           - 9042:9042
-        options: --health-cmd "cqlsh -e 'SELECT release_version FROM system.local'" --health-interval 10s --health-timeout
-          10s --health-start-period 40s --health-retries 15
+        options: >-
+          --tmpfs /var/lib/cassandra:rw,size=2048m
+          --health-cmd "cqlsh -e 'SELECT release_version FROM system.local'"
+          --health-interval 10s --health-timeout 10s --health-start-period 40s --health-retries 15
       kafka:
         image: apache/kafka:3.9.2
         env:

@@ -13,7 +13,10 @@ from app.application.exceptions.groups import (
     InvalidGroupCasRetryAttemptsError,
     MessageSendConflictError,
 )
-from app.application.ports.objects.attachments import AttachmentVerifierProtocol
+from app.application.ports.objects.attachments import (
+    AttachmentVerifierProtocol,
+    verified_message_content,
+)
 from app.application.ports.persistence.repositories.group_commands import (
     GroupSendRepositoryProtocol,
 )
@@ -76,10 +79,9 @@ class SendGroupMessageHandler:
                     )
                 continue
 
-            if content.attachments:
-                await self._attachments.require_ready(
-                    command.actor_id, content.attachments
-                )
+            content = await verified_message_content(
+                self._attachments, command.actor_id, content
+            )
             message = MessagePostingPolicy.create_message(
                 dialog=snapshot.dialog,
                 sender_id=command.actor_id,

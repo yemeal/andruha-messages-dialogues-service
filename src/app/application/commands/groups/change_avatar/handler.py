@@ -54,6 +54,7 @@ class ChangeGroupAvatarHandler:
             snapshot = await self._groups.get_by_id(command.dialog_id)
             if snapshot is None:
                 raise DialogNotFoundError(command.dialog_id)
+            snapshot.dialog.require_can_read(command.actor_id)
 
             try:
                 accepted = await self._groups.get_metadata_result(
@@ -66,9 +67,6 @@ class ChangeGroupAvatarHandler:
                 if accepted.intent != intent:
                     raise GroupMetadataConflictError()
                 return accepted.result
-
-            # Сначала проверяем права участника диалога до внешнего RPC
-            snapshot.dialog.require_can_read(command.actor_id)
 
             # Проверка готовности объекта в Object Storage выполняется один раз за сценарий
             if not avatar_verified:

@@ -25,6 +25,10 @@ from app.application.exceptions.groups import (
     MessageSendConflictError,
 )
 from app.application.ports.dto.outbox import OutboxStatus
+from app.application.ports.objects.attachments import (
+    AttachmentVerifierProtocol,
+    ObjectNotUsableError,
+)
 from app.application.ports.persistence.repositories.dialog_lookup import DialogKind
 from app.domain.exceptions.dialogues import NotDialogParticipantError
 from app.domain.exceptions.messages import (
@@ -67,6 +71,7 @@ OUTBOX_ACK_TIMEOUT_SECONDS = 5
 OUTBOX_ACK_POLL_SECONDS = 0.2
 PERMANENT_SEND_ERRORS = (
     AttachmentsDisabledError,
+    ObjectNotUsableError,
     DialogNotFoundError,
     NotDialogParticipantError,
     MessageSendConflictError,
@@ -93,11 +98,13 @@ class CassandraCommandExecution:
         receipt_writes_enabled: bool = True,
         send_rejection_sync_enabled: bool = True,
         publish_result: Callable[[UUID], Awaitable[bool]] | None = None,
+        attachments: AttachmentVerifierProtocol | None = None,
     ) -> None:
         self._session = session
         self._receipt_writes_enabled = receipt_writes_enabled
         self._send_rejection_sync_enabled = send_rejection_sync_enabled
         self._publish_result = publish_result
+        self._attachments = attachments
         self._rejections = CassandraCommandRejections(session)
         self._outbox = CassandraOutbox(session)
         self._journal = UserProjectionJournal(session)
@@ -122,7 +129,11 @@ class CassandraCommandExecution:
                 command_id=command.command_id, correlation_id=command.correlation_id
             )
             await self._send(
-                MessageWrites(self._session, origin=origin), command, fingerprint
+                MessageWrites(
+                    self._session, origin=origin, attachments=self._attachments
+                ),
+                command,
+                fingerprint,
             )
             return
 

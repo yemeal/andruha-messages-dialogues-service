@@ -10,6 +10,8 @@ from cassandra.query import dict_factory
 
 from app.infrastructure.persistence.cassandra.schema.runner import migrate
 
+KEYSPACE_TIMEOUT_SECONDS = 60
+
 
 @pytest.fixture
 def lost_commit_response():
@@ -42,16 +44,21 @@ def unmigrated_cassandra_session():
             )
         },
     )
-    session = cluster.connect()
     try:
+        session = cluster.connect()
         session.execute(
             f"CREATE KEYSPACE {keyspace} WITH replication = "
-            "{'class': 'SimpleStrategy', 'replication_factor': 1}"
+            "{'class': 'SimpleStrategy', 'replication_factor': 1}",
+            timeout=KEYSPACE_TIMEOUT_SECONDS,
         )
-        session.set_keyspace(keyspace)
-        yield session
+        try:
+            session.set_keyspace(keyspace)
+            yield session
+        finally:
+            session.execute(
+                f"DROP KEYSPACE IF EXISTS {keyspace}", timeout=KEYSPACE_TIMEOUT_SECONDS
+            )
     finally:
-        session.execute(f"DROP KEYSPACE IF EXISTS {keyspace}")
         cluster.shutdown()
 
 

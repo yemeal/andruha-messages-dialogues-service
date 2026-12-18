@@ -126,7 +126,9 @@ class Message(VersionedMutableEntity):
         if self.content is None:
             raise MessageDeletedError()
         content = MessageContent.from_parts(
-            text=text, attachments=self.content.attachments
+            text=text,
+            attachments=self.content.attachments,
+            attachment_snapshots=self.content.attachment_snapshots,
         )
         return self._apply_changes(now=now, content=content)
 
@@ -182,7 +184,11 @@ class Message(VersionedMutableEntity):
             self.dialog_id == dialog_id
             and self.send_key == key
             and attachments == content.attachments
-            and (self.is_deleted or self.is_edited or self.content == content)
+            and (
+                self.is_deleted
+                or self.is_edited
+                or self.text_value == content.text_value
+            )
         )
 
     @property

@@ -7,6 +7,7 @@ from pydantic import Field, field_serializer, field_validator, model_validator
 
 from app.domain.base import VersionedMutableEntity
 from app.domain.clock import ensure_utc
+from app.domain.exceptions.base import InvalidDomainTimestampError
 from app.domain.exceptions.groups import (
     CannotRemoveOwnerError,
     EmptyGroupMembersError,
@@ -47,6 +48,15 @@ class GroupDialog(VersionedMutableEntity):
             default=None, description="Ссылка на готовое изображение в Object Storage."
         ),
     ]
+    last_member_added_at: Annotated[
+        datetime | None,
+        Field(default=None, exclude_if=lambda value: value is None),
+    ]
+
+    @field_validator("last_member_added_at")
+    @classmethod
+    def _normalize_invitation_time(cls, value: datetime | None) -> datetime | None:
+        return ensure_utc(value) if value is not None else None
 
     @field_serializer("avatar_object_id")
     def _serialize_avatar(self, value: ObjectId | None) -> UUID | None:
@@ -78,6 +88,11 @@ class GroupDialog(VersionedMutableEntity):
             raise GroupMemberLimitExceededError()
         if self.owner_id not in self.members:
             raise CannotRemoveOwnerError()
+        if (
+            self.last_member_added_at is not None
+            and self.last_member_added_at < self.created_at
+        ):
+            raise InvalidDomainTimestampError()
         return self
 
     @classmethod
@@ -150,7 +165,9 @@ class GroupDialog(VersionedMutableEntity):
         if user_id in self.members:
             raise GroupMemberAlreadyExistsError()
 
-        return self._apply_changes(now=now, members=self.members | {user_id})
+        return self._apply_changes(
+            now=now, members=self.members | {user_id}, last_member_added_at=now
+        )
 
     def remove_member(self, user_id: UUID, now: datetime, *, actor_id: UUID) -> bool:
         """По запросу участника исключает члена группы, кроме владельца."""

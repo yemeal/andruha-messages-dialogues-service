@@ -3,10 +3,21 @@ from datetime import datetime
 from typing import Literal, Self
 from uuid import UUID, uuid7
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
 from pydantic.alias_generators import to_camel
 
+from app.application.dto.attachments import (
+    AttachmentSnapshotDTO as AttachmentSnapshotDTO,
+)
 from app.domain.clock import utc_now
+from app.domain.limits import MAX_MESSAGE_ATTACHMENTS
 
 REJECTION_CODE_PATTERN = re.compile(r"^[a-z][a-z0-9]*(?:[._][a-z0-9]+)+$")
 
@@ -24,17 +35,6 @@ class BaseEventModel(BaseModel):
     )
 
 
-class AttachmentSnapshotDTO(BaseEventModel):
-    """Снимок метаданных вложения в каноническом сообщении."""
-
-    object_id: UUID
-    media_type: str = Field(min_length=1, max_length=255)
-    size_bytes: int = Field(ge=1, le=26214400)
-    sha256_base64: str = Field(
-        min_length=44, max_length=44, pattern=r"^[A-Za-z0-9+/]{43}=$"
-    )
-
-
 class MessageSnapshotDTO(BaseEventModel):
     """Снимок канонического сообщения по контракту message.v1."""
 
@@ -43,7 +43,23 @@ class MessageSnapshotDTO(BaseEventModel):
     sender_id: UUID
     sent_at: datetime
     text: str | None = Field(default=None, max_length=4096)
-    attachments: tuple[AttachmentSnapshotDTO, ...] = Field(default=(), max_length=4)
+    attachments: tuple[AttachmentSnapshotDTO, ...] = Field(
+        default=(), max_length=MAX_MESSAGE_ATTACHMENTS
+    )
+
+    @field_serializer("attachments")
+    def serialize_attachments(
+        self, attachments: tuple[AttachmentSnapshotDTO, ...]
+    ) -> list[dict[str, object]]:
+        """В message.v1 передаём только поля контракта, имя доступно в истории и sync."""
+        return [
+            item.model_dump(
+                mode="json",
+                by_alias=True,
+                include={"object_id", "media_type", "size_bytes", "sha256_base64"},
+            )
+            for item in attachments
+        ]
 
     @model_validator(mode="after")
     def validate_message(self) -> Self:

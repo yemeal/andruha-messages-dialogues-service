@@ -27,9 +27,13 @@ def test_content_rejects_duplicate_attachment_ids() -> None:
         MessageContent.from_parts(attachments=(attachment, attachment))
 
 
-def test_content_rejects_more_than_four_attachments() -> None:
+def test_content_preserves_ten_attachments_and_rejects_eleven() -> None:
+    ids = tuple(uuid7() for _ in range(10))
+    content = MessageContent.from_parts(attachments=ids)
+    assert tuple(item.value for item in content.attachments) == ids
+
     with pytest.raises(InvalidMessageAttachmentsError):
-        MessageContent.from_parts(attachments=tuple(uuid7() for _ in range(5)))
+        MessageContent.from_parts(attachments=(*ids, uuid7()))
 
 
 def test_empty_text_with_attachments_becomes_absent_and_order_is_preserved() -> None:
