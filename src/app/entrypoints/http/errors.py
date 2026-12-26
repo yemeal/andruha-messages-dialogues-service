@@ -32,7 +32,7 @@ from app.application.ports.objects.attachments import (
 )
 from app.domain.exceptions.base import DomainError
 from app.domain.exceptions.dialogues import NotDialogParticipantError
-from app.domain.exceptions.groups import CannotRemoveOwnerError
+from app.domain.exceptions.groups import CannotRemoveOwnerError, NotGroupOwnerError
 from app.domain.exceptions.messages import (
     MessageDeletedError,
     MessageDeletionForbiddenError,
@@ -77,6 +77,12 @@ def install_errors(app: FastAPI) -> None:
                 "owner_protected",
                 "group owner cannot be removed",
                 409,
+            )
+        elif isinstance(error, NotGroupOwnerError):
+            code, detail, status = (
+                "group_owner_required",
+                "only the owner can edit",
+                403,
             )
         elif isinstance(
             error, (GroupMetadataConflictError, GroupOwnershipConflictError)

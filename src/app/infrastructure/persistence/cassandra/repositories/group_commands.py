@@ -33,6 +33,7 @@ from app.domain.aggregates.direct_dialog import DirectDialog
 from app.domain.aggregates.group_dialog import GroupDialog
 from app.domain.aggregates.receipt_watermark import ReceiptWatermark
 from app.domain.aggregates.saved_dialog import SavedDialog
+from app.domain.value_objects.group_profile import GroupProfile
 from app.infrastructure.persistence.cassandra.driver.async_session import (
     AsyncCassandraSession,
 )
@@ -67,6 +68,11 @@ class _SnapshotRow(BaseModel):
     command_kind: str | None
     revision: int
     last_position: int
+    payload: str
+
+
+class _GroupRow(BaseModel):
+    row_key: str
     payload: str
 
 
@@ -378,7 +384,8 @@ class CassandraGroupCommands:
         try:
             page = await self._session.execute(
                 _read(
-                    "SELECT command_kind, revision, last_position, payload FROM canonical_rows WHERE dialog_id=%s AND row_key='state'",
+                    "SELECT row_key, command_kind, revision, last_position, payload "
+                    "FROM canonical_rows WHERE dialog_id=%s AND row_key IN ('state', 'group:profile')",
                     partition=dialog_id,
                 ),
                 (dialog_id,),
@@ -388,11 +395,23 @@ class CassandraGroupCommands:
             raise StorageUnavailableError(
                 "Canonical dialog read unavailable"
             ) from error
-        if (row := page.one()) is None:
+        rows = {
+            _GroupRow.model_validate(item, from_attributes=True).row_key: item
+            for item in page.current_rows
+        }
+        if (row := rows.get("state")) is None:
             return None
         head = _SnapshotRow.model_validate(row, from_attributes=True)
+        dialog = dialog_from_state(head.command_kind, head.payload)
+        if (
+            isinstance(dialog, GroupDialog)
+            and (extra := rows.get("group:profile")) is not None
+        ):
+            data = _GroupRow.model_validate(extra, from_attributes=True)
+            profile = GroupProfile.model_validate_json(data.payload)
+            dialog = dialog.model_copy(update={"profile": profile})
         return DialogSnapshot(
-            dialog=dialog_from_state(head.command_kind, head.payload),
+            dialog=dialog,
             revision=head.revision,
             last_position=head.last_position,
         )
@@ -598,8 +617,11 @@ class CassandraGroupCommands:
             command_id,
             kind,
             intent_json,
-            GroupDialogDTO.from_domain(candidate).model_dump_json(),
-            dialog_payload=candidate.model_dump_json(),
+            GroupDialogDTO.from_domain(candidate).model_dump_json(exclude={"profile"}),
+            dialog_payload=candidate.model_dump_json(exclude={"profile"}),
+            profile_payload=candidate.profile.model_dump_json()
+            if expected.dialog.profile != candidate.profile
+            else None,
         )
 
     async def commit_command(
@@ -612,6 +634,7 @@ class CassandraGroupCommands:
         result_json: str,
         *,
         dialog_payload: str | None = None,
+        profile_payload: str | None = None,
         watermark: ReceiptWatermark | None = None,
         expected_watermark_version: int = 0,
     ) -> bool:
@@ -626,6 +649,16 @@ class CassandraGroupCommands:
                 return False
             payload_assignment = ", payload=%s" if dialog_payload is not None else ""
             payload_args = (dialog_payload,) if dialog_payload is not None else ()
+            # Отдельная строка в той же партиции оставляет прежний JSON state
+            # читаемым для предыдущей версии приложения при откате.
+            profile_statement = ""
+            profile_args: tuple[object, ...] = ()
+            if profile_payload is not None:
+                profile_statement = (
+                    "UPDATE canonical_rows SET payload=%s "
+                    "WHERE dialog_id=%s AND row_key='group:profile'; "
+                )
+                profile_args = (profile_payload, dialog_id)
             watermark_statement = ""
             watermark_args: tuple[object, ...] = ()
             if watermark is not None:
@@ -665,6 +698,7 @@ class CassandraGroupCommands:
                     "(dialog_id, row_key, command_kind, revision, intent, result) "
                     "VALUES (%s, %s, %s, %s, %s, %s) IF NOT EXISTS; "
                     f"{watermark_statement}"
+                    f"{profile_statement}"
                     "APPLY BATCH",
                     partition=dialog_id,
                 ),
@@ -681,6 +715,7 @@ class CassandraGroupCommands:
                     intent_json,
                     result_json,
                     *watermark_args,
+                    *profile_args,
                 ),
                 timeout=self._timeout,
             )

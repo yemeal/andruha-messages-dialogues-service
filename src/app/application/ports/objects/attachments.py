@@ -5,6 +5,7 @@ from uuid import UUID
 
 from app.application.dto.base import BaseDTO
 from app.domain.aggregates.message import Message
+from app.domain.value_objects.group_profile import FileBanner, MediaCrop
 from app.domain.value_objects.message_content import AttachmentSnapshot, MessageContent
 from app.domain.value_objects.message_send_key import MessageSendKey
 from app.domain.value_objects.object_id import ObjectId
@@ -35,6 +36,14 @@ class MediaVariant(StrEnum):
 class MediaPurpose(StrEnum):
     ATTACHMENT = "message_attachment"
     AVATAR = "avatar"
+    BANNER = "profile_banner"
+    BANNER_SOURCE = "profile_banner_source"
+
+
+class BannerVerifierProtocol(Protocol):
+    async def verify_banner(
+        self, owner_id: UUID, source_id: UUID, banner: FileBanner
+    ) -> MediaCrop: ...
 
 
 class MediaDownload(BaseDTO):

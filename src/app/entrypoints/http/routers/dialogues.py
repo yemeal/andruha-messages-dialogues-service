@@ -14,7 +14,14 @@ from fastapi import (
     Request,
     Response,
 )
-from pydantic import UUID7, AfterValidator, BaseModel, ConfigDict, Field
+from pydantic import (
+    UUID7,
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    model_validator,
+)
 from pydantic.alias_generators import to_camel
 
 from app.application.commands.dialogues.create_direct.command import (
@@ -105,6 +112,12 @@ from app.domain.limits import (
 )
 from app.domain.policies.message_delivery import MessageDeliveryStatus
 from app.domain.policies.shared_content import SharedKind
+from app.domain.value_objects.group_profile import (
+    Banner,
+    Description,
+    MediaCrop,
+    ProfileChange,
+)
 from app.domain.value_objects.message_text import normalize_message_text
 from app.infrastructure.bootstrap.messaging import MessagingRuntime
 from app.infrastructure.security.access_tokens import InvalidAccessTokenError
@@ -134,7 +147,31 @@ class AddMemberRequest(HTTPModel):
 
 
 class RenameGroupRequest(HTTPModel):
-    title: str = Field(min_length=1, max_length=MAX_GROUP_TITLE_LENGTH)
+    title: str | None = Field(
+        default=None, min_length=1, max_length=MAX_GROUP_TITLE_LENGTH
+    )
+    description: Description | None = Field(default=None)
+    banner: Banner | None = Field(default=None)
+    banner_source_id: UUID | None = Field(default=None)
+    banner_crop: MediaCrop | None = Field(default=None)
+    avatar_object_id: UUID | None = Field(default=None)
+    avatar_source_id: UUID | None = Field(default=None)
+    avatar_crop: MediaCrop | None = Field(default=None)
+
+    def changes(self) -> ProfileChange | None:
+        values = self.model_dump(exclude_unset=True, exclude={"title"})
+        return ProfileChange.model_validate(values) if values else None
+
+    @model_validator(mode="after")
+    def validate_changes(self) -> Self:
+        if not self.model_fields_set or (
+            "title" in self.model_fields_set and self.title is None
+        ):
+            raise ValueError(
+                "Provide a group change and a non-empty title if specified"
+            )
+        self.changes()
+        return self
 
 
 class TransferOwnershipRequest(HTTPModel):
@@ -167,13 +204,35 @@ class GroupResponse(HTTPModel):
     participant_ids: tuple[UUID, ...]
     version: int
     avatar_object_id: UUID | None
+    description: Description | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    banner: Banner | None = Field(default=None, exclude_if=lambda value: value is None)
+    banner_source_id: UUID | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    banner_crop: MediaCrop | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    avatar_source_id: UUID | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    avatar_crop: MediaCrop | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     created_at: datetime
     last_member_added_at: datetime | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
 
     @classmethod
-    def from_dto(cls, group: GroupDialogDTO) -> Self:
+    def from_dto(cls, group: GroupDialogDTO, actor: UUID | None = None) -> Self:
+        avatar = group.profile.avatar_source
+        banner = group.profile.banner_source
+        if not avatar or avatar.owner_id != actor or group.owner_id != actor:
+            avatar = None
+        if not banner or banner.owner_id != actor or group.owner_id != actor:
+            banner = None
         return cls(
             dialog_id=group.id,
             kind="GROUP",
@@ -182,6 +241,12 @@ class GroupResponse(HTTPModel):
             participant_ids=group.members,
             version=group.version,
             avatar_object_id=group.avatar_object_id,
+            description=group.profile.description,
+            banner=group.profile.banner,
+            banner_source_id=banner.object_id if banner else None,
+            banner_crop=banner.crop if banner else None,
+            avatar_source_id=avatar.object_id if avatar else None,
+            avatar_crop=avatar.crop if avatar else None,
             created_at=group.created_at,
             last_member_added_at=group.last_member_added_at,
         )
@@ -591,6 +656,7 @@ async def rename_group(
             actor_id=actor,
             dialog_id=dialog_id,
             new_title=body.title,
+            profile_change=body.changes(),
         )
     )
     return await current_group(runtime, actor, dialog_id)
@@ -621,7 +687,7 @@ async def current_group(
     group = await runtime.get_group_by_id(
         GetGroupByIdQuery(actor_id=actor, dialog_id=dialog_id)
     )
-    return GroupResponse.from_dto(group)
+    return GroupResponse.from_dto(group, actor)
 
 
 @router.post("/direct", response_model=CreatedResponse)
@@ -751,7 +817,7 @@ async def dialogs(
         if item.group is not None:
             items.append(
                 GroupCardResponse(
-                    **card.model_dump(), group=GroupResponse.from_dto(item.group)
+                    **card.model_dump(), group=GroupResponse.from_dto(item.group, actor)
                 )
             )
         else:
@@ -787,7 +853,7 @@ async def dialog(
     value = detail.dialog
     card = DialogResponse.from_dto(value, message_view)
     if view == "groups-v1" and value.group is not None:
-        group = GroupResponse.from_dto(value.group)
+        group = GroupResponse.from_dto(value.group, actor)
         return GroupDetailResponse(
             **card.model_dump(),
             group=group,
@@ -832,16 +898,15 @@ async def set_avatar(
     runtime: Runtime,
     idempotency_key: Annotated[UUID7, Header(alias="Idempotency-Key")],
 ) -> GroupResponse:
-    return GroupResponse.from_dto(
-        await runtime.change_group_avatar(
-            ChangeGroupAvatarCommand(
-                dialog_id=dialog_id,
-                actor_id=actor,
-                command_id=idempotency_key,
-                avatar_object_id=body.object_id,
-            )
+    await runtime.change_group_avatar(
+        ChangeGroupAvatarCommand(
+            dialog_id=dialog_id,
+            actor_id=actor,
+            command_id=idempotency_key,
+            avatar_object_id=body.object_id,
         )
     )
+    return await current_group(runtime, actor, dialog_id)
 
 
 @router.delete("/{dialog_id}/avatar", response_model=GroupResponse)
@@ -851,15 +916,14 @@ async def remove_avatar(
     runtime: Runtime,
     idempotency_key: Annotated[UUID7, Header(alias="Idempotency-Key")],
 ) -> GroupResponse:
-    return GroupResponse.from_dto(
-        await runtime.remove_group_avatar(
-            RemoveGroupAvatarCommand(
-                dialog_id=dialog_id,
-                actor_id=actor,
-                command_id=idempotency_key,
-            )
+    await runtime.remove_group_avatar(
+        RemoveGroupAvatarCommand(
+            dialog_id=dialog_id,
+            actor_id=actor,
+            command_id=idempotency_key,
         )
     )
+    return await current_group(runtime, actor, dialog_id)
 
 
 @router.post("/{dialog_id}/attachments/thumbnails")
@@ -886,6 +950,42 @@ async def thumbnail_tickets(
         else DownloadTicketResponse(url=result.url, expires_at=result.expires_at)
         for result in results
     )
+
+
+@router.get("/{dialog_id}/banner/download", response_model=DownloadTicketResponse)
+async def banner_download(
+    dialog_id: UUID,
+    actor: Actor,
+    runtime: Runtime,
+    response: Response,
+    object_id: Annotated[UUID, Query(alias="objectId")],
+) -> DownloadTicketResponse:
+    response.headers["Cache-Control"] = "private, no-store"
+    ticket = await runtime.get_avatar_download(
+        GetAvatarDownloadQuery(
+            actor_id=actor, dialog_id=dialog_id, kind="banner", object_id=object_id
+        )
+    )
+    return DownloadTicketResponse(url=ticket.url, expires_at=ticket.expires_at)
+
+
+@router.get(
+    "/{dialog_id}/{kind}/source/download", response_model=DownloadTicketResponse
+)
+async def group_source_download(
+    dialog_id: UUID,
+    kind: Literal["avatar", "banner"],
+    actor: Actor,
+    runtime: Runtime,
+    response: Response,
+) -> DownloadTicketResponse:
+    response.headers["Cache-Control"] = "private, no-store"
+    ticket = await runtime.get_avatar_download(
+        GetAvatarDownloadQuery(
+            actor_id=actor, dialog_id=dialog_id, kind=kind, source=True
+        )
+    )
+    return DownloadTicketResponse(url=ticket.url, expires_at=ticket.expires_at)
 
 
 @router.get("/{dialog_id}/avatar/download", response_model=DownloadTicketResponse)

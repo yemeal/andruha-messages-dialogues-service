@@ -123,6 +123,7 @@ class GroupMembershipAcceptance:
 
 
 class MetadataAction(StrEnum):
+    PROFILE = "PROFILE"
     RENAME = "RENAME"
     CHANGE_AVATAR = "CHANGE_AVATAR"
     REMOVE_AVATAR = "REMOVE_AVATAR"
@@ -135,8 +136,11 @@ class GroupMetadataIntent:
     action: MetadataAction
     title: GroupTitle | None = None
     avatar_object_id: ObjectId | None = None
+    profile_change: str | None = None
 
     def __post_init__(self) -> None:
+        if (self.action == MetadataAction.PROFILE) != (self.profile_change is not None):
+            raise ValueError("Only PROFILE requires a profile change")
         if self.action == MetadataAction.RENAME:
             if self.title is None or self.avatar_object_id is not None:
                 raise ValueError("RENAME intent requires title and no avatar_object_id")

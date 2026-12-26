@@ -305,11 +305,13 @@ class MessagingRuntime(MessageWrites):
         self.delete_message = DeleteMessageHandler(
             self.messages.changes, utc_now, enabled=message_delete_enabled
         )
-        self.rename_group = RenameGroupDialogHandler(self.groups, utc_now)
         avatars = (
             object_storage.avatars()
             if object_storage is not None
             else TextOnlyAttachments()
+        )
+        self.rename_group = RenameGroupDialogHandler(
+            self.groups, utc_now, avatars=avatars, banners=object_storage
         )
         self.change_group_avatar = ChangeGroupAvatarHandler(
             self.groups, avatars, utc_now

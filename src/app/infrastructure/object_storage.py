@@ -2,6 +2,7 @@
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -20,6 +21,7 @@ from app.application.ports.objects.attachments import (
     VariantUnavailableError,
 )
 from app.core.messaging import MessagingSettings
+from app.domain.value_objects.group_profile import FileBanner, MediaCrop
 from app.domain.value_objects.message_content import AttachmentSnapshot
 from app.domain.value_objects.object_id import ObjectId
 
@@ -31,6 +33,11 @@ class DownloadResponse(BaseModel):
 
     url: str
     expiresAt: AwareDatetime
+
+
+class BannerValidation(BaseModel):
+    ready: Literal[True]
+    crop: MediaCrop
 
 
 class HTTPObjectStorage:
@@ -45,6 +52,23 @@ class HTTPObjectStorage:
 
     def avatars(self) -> HTTPObjectStorage:
         return HTTPObjectStorage(self._client, purpose=MediaPurpose.AVATAR)
+
+    async def verify_banner(
+        self, owner_id: UUID, source_id: UUID, banner: FileBanner
+    ) -> MediaCrop:
+        response = await self._post(
+            "validate-profile-banner",
+            {
+                "ownerId": str(owner_id),
+                "sourceObjectId": str(source_id),
+                "objectId": str(banner.object_id),
+                "posterId": str(banner.poster_id),
+            },
+        )
+        try:
+            return BannerValidation.model_validate_json(response.content).crop
+        except ValueError as error:
+            raise AttachmentsUnavailableError() from error
 
     async def require_ready(
         self,
