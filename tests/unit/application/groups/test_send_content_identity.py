@@ -14,7 +14,11 @@ SECOND_OBJECT_ID = UUID("00000000-0000-4000-8000-000000000102")
 
 class ReadyAttachments:
     async def require_ready(
-        self, sender_id: UUID, attachments: tuple[ObjectId, ...]
+        self,
+        sender_id: UUID,
+        attachments: tuple[ObjectId, ...],
+        *,
+        client_message_id: UUID | None = None,
     ) -> None:
         pass
 

@@ -10,6 +10,12 @@ from app.application.dto.messages import EditGroupMessageTextResult, MessageTomb
 from app.application.events.factory import EventFactory, message_event_for_recipient
 from app.application.exceptions.dependencies import StorageUnavailableError
 from app.application.exceptions.groups import MessageEditConflictError
+from app.application.ports.objects.attachments import (
+    AttachmentRelease,
+    AttachmentReleaseProtocol,
+    AttachmentsUnavailableError,
+    ObjectNotUsableError,
+)
 from app.application.ports.persistence.models import (
     DeleteMessageAcceptance,
     DeleteMessageIntent,
@@ -27,7 +33,10 @@ from app.infrastructure.persistence.cassandra.recovery.commands import (
     repair_commands,
 )
 from app.infrastructure.persistence.cassandra.recovery.outbox import CassandraOutbox
-from app.infrastructure.persistence.cassandra.recovery.work import CassandraWork
+from app.infrastructure.persistence.cassandra.recovery.work import (
+    CassandraWork,
+    WorkItem,
+)
 from app.infrastructure.persistence.cassandra.repositories.message_acceptance import (
     CHANGE_KINDS,
     DELETE_KIND,
@@ -46,10 +55,16 @@ DELETE_INTENT = TypeAdapter(DeleteMessageIntent)
 
 
 class CassandraMessageChanges:
-    def __init__(self, views: CassandraMessageViews) -> None:
+    def __init__(
+        self,
+        views: CassandraMessageViews,
+        releases: AttachmentReleaseProtocol | None = None,
+    ) -> None:
         self.views = views
         self.journal = views.groups
         self.work = CassandraWork(views.session, kind="message-changes")
+        self.release_work = CassandraWork(views.session, kind="attachment-releases")
+        self.releases = releases
         self.outbox = CassandraOutbox(views.session)
         self.events = EventFactory()
 
@@ -239,6 +254,26 @@ class CassandraMessageChanges:
         await self.journal.publish_in_batches(
             task.dialog_id, task.command_id, change.recipients, publish
         )
+        # Задача переживает сбой Storage. До её записи команда остаётся в журнале.
+        release = AttachmentRelease.from_deleted(message)
+        if release is not None:
+            await self.release_work.enqueue(str(message.id), release.model_dump_json())
+
+    async def _release(self, item: WorkItem) -> None:
+        if self.releases is None:
+            raise StorageUnavailableError("Attachment storage is disabled")
+        try:
+            await self.releases.release(
+                AttachmentRelease.model_validate_json(item.payload)
+            )
+        except (AttachmentsUnavailableError, ObjectNotUsableError) as error:
+            raise StorageUnavailableError("Attachment release is pending") from error
+        await self.release_work.remove(item.row_key.removeprefix("task:"), item.payload)
+
+    async def repair_releases(self, limit: int) -> int:
+        if self.releases is None:
+            return 0
+        return await self.release_work.repair(limit, self._release)
 
     @storage_boundary
     async def repair_pending(self, limit: int) -> int:

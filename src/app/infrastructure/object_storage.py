@@ -10,6 +10,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, TypeAdapter
 
 from app.application.dto.attachments import AttachmentSnapshotDTO
 from app.application.ports.objects.attachments import (
+    AttachmentRelease,
     AttachmentsUnavailableError,
     MediaDownload,
     MediaPurpose,
@@ -49,6 +50,8 @@ class HTTPObjectStorage:
         self,
         sender_id: UUID,
         attachments: tuple[ObjectId, ...],
+        *,
+        client_message_id: UUID | None = None,
     ) -> tuple[AttachmentSnapshot, ...]:
         ids = tuple(item.value for item in attachments)
         response = await self._post(
@@ -58,6 +61,7 @@ class HTTPObjectStorage:
                 "purpose": self._purpose.value,
                 "objectIds": [str(object_id) for object_id in ids],
             },
+            client_message_id=client_message_id,
         )
         try:
             snapshots = _SNAPSHOTS.validate_json(response.content)
@@ -69,6 +73,16 @@ class HTTPObjectStorage:
             )
         except ValueError as error:
             raise AttachmentsUnavailableError() from error
+
+    async def release(self, request: AttachmentRelease) -> None:
+        await self._post(
+            "release-use",
+            {
+                "ownerId": str(request.owner_id),
+                "clientMessageId": str(request.client_message_id),
+                "objectIds": [str(item) for item in request.object_ids],
+            },
+        )
 
     async def create_download(
         self,
@@ -90,11 +104,18 @@ class HTTPObjectStorage:
         return MediaDownload(url=ticket.url, expires_at=ticket.expiresAt)
 
     async def _post(
-        self, path: str, payload: dict[str, str | list[str]]
+        self,
+        path: str,
+        payload: dict[str, str | list[str]],
+        *,
+        client_message_id: UUID | None = None,
     ) -> httpx2.Response:
+        headers = (
+            {"X-Client-Message-Id": str(client_message_id)} if client_message_id else {}
+        )
         try:
             response = await self._client.post(
-                f"/internal/v1/objects/{path}", json=payload
+                f"/internal/v1/objects/{path}", json=payload, headers=headers
             )
         except httpx2.RequestError as error:
             raise AttachmentsUnavailableError() from error
