@@ -6,6 +6,7 @@ from pydantic import Field
 
 from app.application.dto.base import BaseDTO
 from app.domain.aggregates.group_dialog import GroupDialog
+from app.domain.value_objects.group_profile import GroupProfile
 
 
 class GroupDialogDTO(BaseDTO):
@@ -14,6 +15,9 @@ class GroupDialogDTO(BaseDTO):
     owner_id: UUID
     members: tuple[UUID, ...]
     avatar_object_id: UUID | None
+    profile: GroupProfile = Field(
+        default_factory=GroupProfile, exclude_if=lambda value: value == GroupProfile()
+    )
     version: int
     created_at: datetime
     updated_at: datetime | None
@@ -26,6 +30,7 @@ class GroupDialogDTO(BaseDTO):
         return cls(
             id=group.id,
             title=group.title.value,
+            profile=group.profile,
             owner_id=group.owner_id,
             members=tuple(sorted(group.members)),
             avatar_object_id=(

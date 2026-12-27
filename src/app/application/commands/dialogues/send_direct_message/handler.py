@@ -67,9 +67,7 @@ class SendDirectMessageHandler:
                 raise MessageSendConflictError()
             return SendDirectMessageResult(message=message_snapshot(existing))
 
-        content = await verified_message_content(
-            self._attachments, command.actor_id, content
-        )
+        content = await verified_message_content(self._attachments, send_key, content)
 
         last_pos = await self._direct_messages.get_last_position(command.dialog_id)
         message = MessagePostingPolicy.create_message(

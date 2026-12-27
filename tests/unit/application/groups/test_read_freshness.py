@@ -49,7 +49,11 @@ class StaleSendReads:
 
 class NoAttachments:
     async def require_ready(
-        self, sender_id: UUID, attachments: tuple[ObjectId, ...]
+        self,
+        sender_id: UUID,
+        attachments: tuple[ObjectId, ...],
+        *,
+        client_message_id: UUID | None = None,
     ) -> None:
         raise AssertionError("This scenario has no attachments")
 

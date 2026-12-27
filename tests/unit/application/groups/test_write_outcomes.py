@@ -78,7 +78,13 @@ class WriteOutcomeGroups:
 
 
 class NoAttachments:
-    async def require_ready(self, sender_id: UUID, attachments: tuple) -> None:
+    async def require_ready(
+        self,
+        sender_id: UUID,
+        attachments: tuple,
+        *,
+        client_message_id: UUID | None = None,
+    ) -> None:
         raise AssertionError("This scenario has no attachments")
 
 

@@ -18,6 +18,7 @@ from app.application.exceptions.groups import (
     MessageSendConflictError,
 )
 from app.application.ports.dto.outbox import OutboxMessage
+from app.application.ports.objects.attachments import AttachmentReleaseProtocol
 from app.application.ports.persistence.models import GroupSnapshot
 from app.domain.aggregates.direct_dialog import DirectDialog
 from app.domain.aggregates.group_dialog import GroupDialog
@@ -131,6 +132,7 @@ class CassandraMessages:
         timeout_seconds: float = 5,
         origin: CommandOrigin | None = None,
         group_lifecycle_events_enabled: bool = False,
+        releases: AttachmentReleaseProtocol | None = None,
     ) -> None:
         self.session = (
             session
@@ -144,7 +146,7 @@ class CassandraMessages:
             self.session,
             group_outbox=self.outbox if group_lifecycle_events_enabled else None,
         )
-        self.changes = CassandraMessageChanges(self.views)
+        self.changes = CassandraMessageChanges(self.views, releases)
         self.direct_receipts = CassandraDirectReceipts(
             self.views, self.outbox, origin=origin
         )
@@ -599,6 +601,7 @@ class CassandraMessages:
         queues = [
             ("group_changes", self.views.groups.repair_pending),
             ("message_changes", self.changes.repair_pending),
+            ("attachment_releases", self.changes.repair_releases),
         ]
         if recover_receipts:
             queues.extend(

@@ -80,7 +80,7 @@ class SendGroupMessageHandler:
                 continue
 
             content = await verified_message_content(
-                self._attachments, command.actor_id, content
+                self._attachments, send_key, content
             )
             message = MessagePostingPolicy.create_message(
                 dialog=snapshot.dialog,
