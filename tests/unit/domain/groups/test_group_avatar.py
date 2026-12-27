@@ -6,9 +6,10 @@ from pydantic import ValidationError
 
 from app.domain import GroupDialog, ObjectId
 from app.domain.exceptions import InvalidDomainTimestampError, NotGroupMemberError
+from app.domain.exceptions.groups import NotGroupOwnerError
 
 
-def test_member_can_set_replace_and_remove_group_avatar(
+def test_only_owner_can_set_replace_and_remove_group_avatar(
     alice_id: UUID, bob_id: UUID, now: datetime
 ) -> None:
     group = GroupDialog.create(
@@ -18,13 +19,17 @@ def test_member_can_set_replace_and_remove_group_avatar(
     second = ObjectId.from_uuid(UUID("01995140-0000-7000-8000-000000000021"))
 
     assert group.avatar_object_id is None
-    assert group.change_avatar(first, now + timedelta(seconds=1), actor_id=bob_id)
+    with pytest.raises(NotGroupOwnerError):
+        group.change_avatar(first, now + timedelta(seconds=1), actor_id=bob_id)
+    assert group.change_avatar(first, now + timedelta(seconds=1), actor_id=alice_id)
     assert group.avatar_object_id == first
     assert group.version == 2
     assert group.change_avatar(second, now + timedelta(seconds=2), actor_id=alice_id)
     assert group.avatar_object_id == second
     assert group.version == 3
-    assert group.remove_avatar(now + timedelta(seconds=3), actor_id=bob_id)
+    with pytest.raises(NotGroupOwnerError):
+        group.remove_avatar(now + timedelta(seconds=3), actor_id=bob_id)
+    assert group.remove_avatar(now + timedelta(seconds=3), actor_id=alice_id)
     assert group.avatar_object_id is None
     assert group.version == 4
 

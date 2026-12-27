@@ -69,6 +69,7 @@ class ChangeGroupAvatarHandler:
                 return accepted.result
 
             # Проверка готовности объекта в Object Storage выполняется один раз за сценарий
+            snapshot.dialog.require_owner(command.actor_id)
             if not avatar_verified:
                 await self._attachments.require_ready(command.actor_id, (avatar_ref,))
                 avatar_verified = True

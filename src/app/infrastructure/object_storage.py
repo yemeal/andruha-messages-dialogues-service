@@ -2,6 +2,7 @@
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -10,6 +11,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, TypeAdapter
 
 from app.application.dto.attachments import AttachmentSnapshotDTO
 from app.application.ports.objects.attachments import (
+    AttachmentRelease,
     AttachmentsUnavailableError,
     MediaDownload,
     MediaPurpose,
@@ -19,6 +21,7 @@ from app.application.ports.objects.attachments import (
     VariantUnavailableError,
 )
 from app.core.messaging import MessagingSettings
+from app.domain.value_objects.group_profile import FileBanner, MediaCrop
 from app.domain.value_objects.message_content import AttachmentSnapshot
 from app.domain.value_objects.object_id import ObjectId
 
@@ -30,6 +33,11 @@ class DownloadResponse(BaseModel):
 
     url: str
     expiresAt: AwareDatetime
+
+
+class BannerValidation(BaseModel):
+    ready: Literal[True]
+    crop: MediaCrop
 
 
 class HTTPObjectStorage:
@@ -45,10 +53,29 @@ class HTTPObjectStorage:
     def avatars(self) -> HTTPObjectStorage:
         return HTTPObjectStorage(self._client, purpose=MediaPurpose.AVATAR)
 
+    async def verify_banner(
+        self, owner_id: UUID, source_id: UUID, banner: FileBanner
+    ) -> MediaCrop:
+        response = await self._post(
+            "validate-profile-banner",
+            {
+                "ownerId": str(owner_id),
+                "sourceObjectId": str(source_id),
+                "objectId": str(banner.object_id),
+                "posterId": str(banner.poster_id),
+            },
+        )
+        try:
+            return BannerValidation.model_validate_json(response.content).crop
+        except ValueError as error:
+            raise AttachmentsUnavailableError() from error
+
     async def require_ready(
         self,
         sender_id: UUID,
         attachments: tuple[ObjectId, ...],
+        *,
+        client_message_id: UUID | None = None,
     ) -> tuple[AttachmentSnapshot, ...]:
         ids = tuple(item.value for item in attachments)
         response = await self._post(
@@ -58,6 +85,7 @@ class HTTPObjectStorage:
                 "purpose": self._purpose.value,
                 "objectIds": [str(object_id) for object_id in ids],
             },
+            client_message_id=client_message_id,
         )
         try:
             snapshots = _SNAPSHOTS.validate_json(response.content)
@@ -69,6 +97,16 @@ class HTTPObjectStorage:
             )
         except ValueError as error:
             raise AttachmentsUnavailableError() from error
+
+    async def release(self, request: AttachmentRelease) -> None:
+        await self._post(
+            "release-use",
+            {
+                "ownerId": str(request.owner_id),
+                "clientMessageId": str(request.client_message_id),
+                "objectIds": [str(item) for item in request.object_ids],
+            },
+        )
 
     async def create_download(
         self,
@@ -90,11 +128,18 @@ class HTTPObjectStorage:
         return MediaDownload(url=ticket.url, expires_at=ticket.expiresAt)
 
     async def _post(
-        self, path: str, payload: dict[str, str | list[str]]
+        self,
+        path: str,
+        payload: dict[str, str | list[str]],
+        *,
+        client_message_id: UUID | None = None,
     ) -> httpx2.Response:
+        headers = (
+            {"X-Client-Message-Id": str(client_message_id)} if client_message_id else {}
+        )
         try:
             response = await self._client.post(
-                f"/internal/v1/objects/{path}", json=payload
+                f"/internal/v1/objects/{path}", json=payload, headers=headers
             )
         except httpx2.RequestError as error:
             raise AttachmentsUnavailableError() from error

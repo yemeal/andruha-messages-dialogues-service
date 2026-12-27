@@ -35,7 +35,7 @@ def avatar_id() -> UUID:
 
 @pytest.mark.asyncio
 async def test_change_avatar_success(
-    groups, bob_id: UUID, avatar_id: UUID, clock, make_attachments
+    groups, alice_id: UUID, avatar_id: UUID, clock, make_attachments
 ) -> None:
     attachments = make_attachments({ObjectId.from_uuid(avatar_id)})
     handler = ChangeGroupAvatarHandler(
@@ -43,11 +43,10 @@ async def test_change_avatar_success(
     )
 
     command_id = UUID("01995140-0000-7000-8000-0000000000d1")
-    # Bob is regular member, not owner, but can change avatar
     result = await handler(
         ChangeGroupAvatarCommand(
             dialog_id=groups.current.dialog.id,
-            actor_id=bob_id,
+            actor_id=alice_id,
             command_id=command_id,
             avatar_object_id=avatar_id,
         )
@@ -138,7 +137,7 @@ async def test_change_avatar_command_id_conflict(
 
 @pytest.mark.asyncio
 async def test_change_avatar_verifies_attachment_only_once_on_cas_retries(
-    groups, bob_id: UUID, avatar_id: UUID, clock, make_attachments
+    groups, alice_id: UUID, avatar_id: UUID, clock, make_attachments
 ) -> None:
     attachments = make_attachments({ObjectId.from_uuid(avatar_id)})
     handler = ChangeGroupAvatarHandler(
@@ -165,7 +164,7 @@ async def test_change_avatar_verifies_attachment_only_once_on_cas_retries(
     result = await handler(
         ChangeGroupAvatarCommand(
             dialog_id=groups.current.dialog.id,
-            actor_id=bob_id,
+            actor_id=alice_id,
             command_id=UUID("01995140-0000-7000-8000-0000000000d7"),
             avatar_object_id=avatar_id,
         )

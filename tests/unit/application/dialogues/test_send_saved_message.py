@@ -78,7 +78,13 @@ class DummyAttachmentVerifier(AttachmentVerifierProtocol):
     def __init__(self) -> None:
         self.verified: list[tuple[UUID, tuple]] = []
 
-    async def require_ready(self, actor_id: UUID, attachments: tuple) -> None:
+    async def require_ready(
+        self,
+        actor_id: UUID,
+        attachments: tuple,
+        *,
+        client_message_id: UUID | None = None,
+    ) -> None:
         self.verified.append((actor_id, attachments))
 
 

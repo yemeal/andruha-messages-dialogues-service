@@ -20,8 +20,21 @@ def test_management_contract_requires_key_and_only_the_command_input(
     )
     body = operation["requestBody"]["content"]["application/json"]["schema"]
     schema = api["components"]["schemas"][body["$ref"].split("/")[-1]]
-    assert schema["required"] == [field]
-    assert list(schema["properties"]) == [field]
+    if resource == "group":
+        assert not schema.get("required")
+        assert set(schema["properties"]) == {
+            field,
+            "description",
+            "banner",
+            "bannerSourceId",
+            "bannerCrop",
+            "avatarObjectId",
+            "avatarSourceId",
+            "avatarCrop",
+        }
+    else:
+        assert schema["required"] == [field]
+        assert list(schema["properties"]) == [field]
     assert schema["additionalProperties"] is False
 
 

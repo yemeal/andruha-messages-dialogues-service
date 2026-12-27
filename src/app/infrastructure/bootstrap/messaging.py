@@ -64,6 +64,7 @@ from app.application.exceptions.dependencies import StorageUnavailableError
 from app.application.ports.identity.member_profiles import MemberProfilesProtocol
 from app.application.ports.identity.registered_users import RegisteredUsersProtocol
 from app.application.ports.objects.attachments import (
+    AttachmentReleaseProtocol,
     AttachmentsUnavailableError,
     AttachmentVerifierProtocol,
     MediaDownload,
@@ -166,7 +167,11 @@ class AttachmentsDisabledError(AttachmentsUnavailableError):
 
 class TextOnlyAttachments:
     async def require_ready(
-        self, sender_id: UUID, attachments: tuple[ObjectId, ...]
+        self,
+        sender_id: UUID,
+        attachments: tuple[ObjectId, ...],
+        *,
+        client_message_id: UUID | None = None,
     ) -> None:
         raise AttachmentsDisabledError()
 
@@ -194,6 +199,7 @@ class MessageWrites:
         receipt_writes_enabled: bool = True,
         group_lifecycle_events_enabled: bool = False,
         attachments: AttachmentVerifierProtocol | None = None,
+        releases: AttachmentReleaseProtocol | None = None,
     ) -> None:
         self.session = (
             session
@@ -204,6 +210,7 @@ class MessageWrites:
         self.saved = CassandraSavedDialogs(self.session)
         self.messages = CassandraMessages(
             self.session,
+            releases=releases,
             origin=origin,
             group_lifecycle_events_enabled=group_lifecycle_events_enabled,
         )
@@ -283,6 +290,7 @@ class MessagingRuntime(MessageWrites):
             receipt_writes_enabled=receipt_writes_enabled,
             group_lifecycle_events_enabled=group_lifecycle_events_enabled,
             attachments=object_storage,
+            releases=object_storage,
         )
         self._receipt_writes_enabled = receipt_writes_enabled
         self.verifier = verifier
@@ -297,11 +305,13 @@ class MessagingRuntime(MessageWrites):
         self.delete_message = DeleteMessageHandler(
             self.messages.changes, utc_now, enabled=message_delete_enabled
         )
-        self.rename_group = RenameGroupDialogHandler(self.groups, utc_now)
         avatars = (
             object_storage.avatars()
             if object_storage is not None
             else TextOnlyAttachments()
+        )
+        self.rename_group = RenameGroupDialogHandler(
+            self.groups, utc_now, avatars=avatars, banners=object_storage
         )
         self.change_group_avatar = ChangeGroupAvatarHandler(
             self.groups, avatars, utc_now

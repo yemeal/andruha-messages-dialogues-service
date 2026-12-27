@@ -17,6 +17,7 @@ from app.domain.exceptions.groups import (
     NotGroupOwnerError,
 )
 from app.domain.limits import MAX_GROUP_MEMBERS
+from app.domain.value_objects.group_profile import GroupProfile, ProfileChange
 from app.domain.value_objects.group_title import GroupTitle
 from app.domain.value_objects.object_id import ObjectId
 
@@ -48,6 +49,9 @@ class GroupDialog(VersionedMutableEntity):
             default=None, description="Ссылка на готовое изображение в Object Storage."
         ),
     ]
+    profile: GroupProfile = Field(
+        default_factory=GroupProfile, exclude_if=lambda value: value == GroupProfile()
+    )
     last_member_added_at: Annotated[
         datetime | None,
         Field(default=None, exclude_if=lambda value: value is None),
@@ -189,6 +193,35 @@ class GroupDialog(VersionedMutableEntity):
         t = GroupTitle.from_str(new_title) if isinstance(new_title, str) else new_title
         return self._apply_changes(now=now, title=t)
 
+    def require_owner(self, actor_id: UUID) -> None:
+        self.require_can_read(actor_id)
+        if self.owner_id != actor_id:
+            raise NotGroupOwnerError()
+
+    def edit_profile(
+        self,
+        patch: ProfileChange,
+        title: GroupTitle | None,
+        now: datetime,
+        *,
+        actor_id: UUID,
+    ) -> bool:
+        """Применяет настройки владельца одной сменой версии группы."""
+        self.require_owner(actor_id)
+        avatar = self.avatar_object_id
+        if "avatar_object_id" in patch.model_fields_set:
+            avatar = (
+                ObjectId.from_uuid(patch.avatar_object_id)
+                if patch.avatar_object_id
+                else None
+            )
+        return self._apply_changes(
+            now=now,
+            profile=self.profile.changed(patch, actor_id),
+            title=title or self.title,
+            avatar_object_id=avatar,
+        )
+
     def change_owner(
         self, new_owner_id: UUID, now: datetime, *, actor_id: UUID
     ) -> bool:
@@ -200,20 +233,35 @@ class GroupDialog(VersionedMutableEntity):
         if new_owner_id not in self.members:
             raise NotGroupMemberError()
 
-        return self._apply_changes(now=now, owner_id=new_owner_id)
+        if new_owner_id == self.owner_id:
+            return False
+        public = GroupProfile(
+            description=self.profile.description, banner=self.profile.banner
+        )
+        return self._apply_changes(now=now, owner_id=new_owner_id, profile=public)
 
     def change_avatar(
         self, object_id: ObjectId | UUID, now: datetime, *, actor_id: UUID
     ) -> bool:
         """
-        Меняет ссылку на аватар по запросу участника. Готовность объекта и право на него
+        Меняет ссылку на аватар по запросу владельца. Готовность объекта и право на него
         проверяет прикладной слой.
         """
-        self.require_can_read(actor_id)
+        self.require_owner(actor_id)
         reference = ObjectId.model_validate(object_id)
-        return self._apply_changes(now=now, avatar_object_id=reference)
+        if reference == self.avatar_object_id:
+            return False
+        return self._apply_changes(
+            now=now,
+            avatar_object_id=reference,
+            profile=self.profile.model_copy(update={"avatar_source": None}),
+        )
 
     def remove_avatar(self, now: datetime, *, actor_id: UUID) -> bool:
         """Отвязывает внешний объект аватара от группы."""
-        self.require_can_read(actor_id)
-        return self._apply_changes(now=now, avatar_object_id=None)
+        self.require_owner(actor_id)
+        return self._apply_changes(
+            now=now,
+            avatar_object_id=None,
+            profile=self.profile.model_copy(update={"avatar_source": None}),
+        )

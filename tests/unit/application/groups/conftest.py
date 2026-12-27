@@ -255,7 +255,11 @@ class ConditionalGroups:
 
 class ReadyAttachments:
     async def require_ready(
-        self, sender_id: UUID, attachments: tuple[ObjectId, ...]
+        self,
+        sender_id: UUID,
+        attachments: tuple[ObjectId, ...],
+        *,
+        client_message_id: UUID | None = None,
     ) -> None:
         if attachments:
             raise ValueError("This fixture only confirms messages without attachments")
@@ -300,7 +304,11 @@ class FakeAttachmentVerifier:
         self.checked: list[tuple[UUID, tuple[ObjectId, ...]]] = []
 
     async def require_ready(
-        self, sender_id: UUID, attachments: tuple[ObjectId, ...]
+        self,
+        sender_id: UUID,
+        attachments: tuple[ObjectId, ...],
+        *,
+        client_message_id: UUID | None = None,
     ) -> None:
         self.checked.append((sender_id, attachments))
         for item in attachments:
